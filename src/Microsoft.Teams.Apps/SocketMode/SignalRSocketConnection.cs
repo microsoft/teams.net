@@ -261,6 +261,10 @@ internal sealed class SignalRSocketConnection : ISocketConnection
     {
         bool planned = Volatile.Read(ref _stopped) != 0;
 
+        // Claim the close report before settling readiness.
+        // Failing readiness resumes startup cleanup, which stops the connection and raises a planned close that must not replace this one.
+        bool firstClose = Interlocked.Exchange(ref _closedReported, 1) == 0;
+
         if (!planned
             && Interlocked.CompareExchange(ref _readySettled, 1, 0) == 0)
         {
@@ -269,12 +273,10 @@ internal sealed class SignalRSocketConnection : ISocketConnection
                     "Socket Mode connection closed before SocketReady."));
         }
 
-        if (Interlocked.Exchange(ref _closedReported, 1) != 0)
+        if (firstClose)
         {
-            return;
+            _handlers.OnClosed(error, planned);
         }
-
-        _handlers.OnClosed(error, planned);
     }
 
     private async Task StopCoreAsync()
