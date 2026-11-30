@@ -9,6 +9,8 @@
 		<Nullable>enable</Nullable>
 		<!-- Internal parsing and wiring use the experimental Plan and Socket Mode APIs. -->
 		<NoWarn>$(NoWarn);ExperimentalTeamsPlan;ExperimentalTeamsSocketMode</NoWarn>
+		<!-- Core's internals are visible here, so keep our ThisAssembly out of the global namespace where Core's lives. -->
+		<NBGV_ThisAssemblyNamespace>Microsoft.Teams.Apps</NBGV_ThisAssemblyNamespace>
 	</PropertyGroup>
 
 	<PropertyGroup>
@@ -37,5 +39,6 @@
 		<InternalsVisibleTo Include="Microsoft.Teams.Apps.UnitTests" />
 		<InternalsVisibleTo Include="Microsoft.Teams.M365Extensions" />
 		<InternalsVisibleTo Include="Microsoft.Teams.M365Extensions.UnitTests" />
+		<InternalsVisibleTo Include="IntegrationTests" />
 	</ItemGroup>
 </Project>

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
@@ -41,6 +42,24 @@ internal static class Telemetry
     public static readonly Histogram<double> OutboundDuration =
         Meter.CreateHistogram<double>("teams.outbound.duration", unit: "ms", description: "Duration of Core HTTP client calls.");
 
+    public static readonly Counter<long> AppTokenClientSecretSharePoint =
+        Meter.CreateCounter<long>("teams.auth.app_token.client_secret_sharepoint", description: "Tokens issued for a client secret that GetAppTokenAsync returned for a SharePoint scope. SharePoint doesn't support tokens issued for a client secret for file downloads.");
+
+    // Each bot's section records its own points. Bots configured the same way share a point, as OpenTelemetry merges points with the same tags.
+    private static readonly ConcurrentDictionary<string, Measurement<int>[]> s_configuredCredentials = new(StringComparer.Ordinal);
+
+    public static readonly ObservableGauge<int> ConfiguredCredentials =
+        Meter.CreateObservableGauge("teams.auth.credentials", ConfiguredCredentialPoints, description: "The kinds of credential the app's bots have configured for their own tokens and for file downloads, one point for each distinct set of tags. Always 1.");
+
+    /// <summary>Record the kinds of credential a bot's section has configured, which <see cref="ConfiguredCredentials"/> then reports.</summary>
+    public static void RecordConfiguredCredentials(string sectionName, Measurement<int>[] points) => s_configuredCredentials[sectionName] = points;
+
+    /// <summary>Forget what every section recorded. For tests.</summary>
+    internal static void ClearConfiguredCredentials() => s_configuredCredentials.Clear();
+
+    private static IEnumerable<Measurement<int>> ConfiguredCredentialPoints()
+        => s_configuredCredentials.Values.SelectMany(points => points).DistinctBy(point => string.Join(';', point.Tags.ToArray().Select(tag => $"{tag.Key}={tag.Value}").Order(StringComparer.Ordinal)));
+
     /// <summary>
     /// Span names for telemetry emitted by the SDK. These are used to identify spans in traces.
     /// </summary>
@@ -67,8 +86,49 @@ internal static class Telemetry
         public const string MiddlewareIndex = "middleware.index";
         public const string AuthFlow = "auth.flow";
         public const string AuthScope = "auth.scope";
+        public const string AuthCredentialUse = "auth.credential.use";
+        public const string AuthCredentialKind = "auth.credential.kind";
+        public const string AuthCertificateSource = "auth.certificate.source";
+        public const string AuthTokenCachedSecretDropped = "auth.token.cached_secret_dropped";
         public const string Client = "client.name";
         public const string ClientOperation = "client.operation";
+    }
+
+    /// <summary>
+    /// Values for the <c>auth.credential.use</c> tag: which of the bot's credentials a point or a span is about.
+    /// </summary>
+    public static class AuthCredentialUses
+    {
+        /// <summary>The credential for the bot's own tokens, such as the Bot Framework token and <c>GetAppTokenAsync</c>.</summary>
+        public const string Main = "main";
+
+        /// <summary>The credential the file helpers get the SharePoint token with.</summary>
+        public const string SharePoint = "sharepoint";
+    }
+
+    /// <summary>
+    /// Values for the <c>auth.credential.kind</c> tag. Only the kind, never a secret, a path or a thumbprint.
+    /// </summary>
+    public static class AuthCredentialKinds
+    {
+        public const string ClientSecret = "client_secret";
+        public const string Certificate = "certificate";
+        public const string FederatedIdentity = "federated_identity";
+        public const string ManagedIdentity = "managed_identity";
+        public const string None = "none";
+    }
+
+    /// <summary>
+    /// Values for the <c>auth.certificate.source</c> tag: where a certificate is loaded from.
+    /// </summary>
+    public static class AuthCertificateSources
+    {
+        public const string Pem = "pem";
+        public const string Pfx = "pfx";
+        public const string Base64 = "base64";
+        public const string Store = "store";
+        public const string KeyVault = "key_vault";
+        public const string Other = "other";
     }
 
     /// <summary>

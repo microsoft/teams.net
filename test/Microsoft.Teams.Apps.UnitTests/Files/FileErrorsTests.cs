@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
 
@@ -17,6 +18,7 @@ public class FileErrorsTests
         // Re-parenting under FileException widens the hierarchy rather than narrowing it: existing catch clauses
         // still hold, and one clause now covers a failure mode added later.
         Assert.IsAssignableFrom<FileException>(new FileUrlExpiredException(FileUrlExpiredReason.FirstFetch));
+        Assert.IsAssignableFrom<FileException>(new FileSharePointTokenException(FileSharePointTokenReason.NoCredential));
         Assert.IsAssignableFrom<FileException>(new FileScopeNotSupportedException(ConversationType.GroupChat));
         Assert.IsAssignableFrom<FileException>(new FileCredentialException(FileActor.App));
         Assert.IsAssignableFrom<FileException>(new FileAccessException(403, FileActor.AgenticUser));
@@ -100,5 +102,88 @@ public class FileErrorsTests
 
         Assert.Contains("DownloadedFile", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("Files.Read.All", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(FileSharePointTokenReason.NoCredential, "SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.")]
+    [InlineData(FileSharePointTokenReason.CredentialFailed, "The error's `InnerException` has the reason. Common causes: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.")]
+    [InlineData(FileSharePointTokenReason.NoTenant, "neither the file attachment nor the conversation has a tenant ID")]
+    [InlineData(FileSharePointTokenReason.ClientSecretToken, "the SharePoint token came from a client secret, which SharePoint doesn't support for file downloads")]
+    [InlineData(FileSharePointTokenReason.AgenticIdentity, "this turn is from an agentic identity, which never sends the bot's SharePoint token")]
+    public void SharePointTokenError_SaysWhyThereWasNoToken_AndThatNothingWasSent(FileSharePointTokenReason reason, string why)
+    {
+        InvalidOperationException cause = new("not-a-real-failure");
+        FileSharePointTokenException error = new(reason);
+        FileSharePointTokenException withCause = new(reason, cause);
+
+        Assert.Equal(reason, error.Reason);
+        Assert.StartsWith("cannot download file: ", error.Message, StringComparison.Ordinal);
+        Assert.Contains(why, error.Message, StringComparison.Ordinal);
+        Assert.Contains("only pre-authorized download URLs are fetched without", error.Message, StringComparison.Ordinal);
+        Assert.Contains("no request was sent", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(reason, withCause.Reason);
+        Assert.Equal(error.Message, withCause.Message);
+        Assert.Same(cause, withCause.InnerException);
+    }
+
+    [Fact]
+    public void SharePointTokenError_LeavesTheReasonUnset_WhenBuiltWithoutOne()
+    {
+        InvalidOperationException cause = new("not-a-real-failure");
+        FileSharePointTokenException[] errors = [new(), new("not-a-real-message"), new("not-a-real-message", cause)];
+
+        Assert.All(errors, error => Assert.Null(error.Reason));
+        Assert.Equal("cannot download file: there's no SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent", errors[0].Message);
+        Assert.Equal("not-a-real-message", errors[1].Message);
+        Assert.Same(cause, errors[2].InnerException);
+    }
+
+    /// <summary>
+    /// The release threw <see cref="HttpRequestException"/> for these statuses, so an existing <c>catch (HttpRequestException)</c> still catches it, with the status.
+    /// It isn't a <see cref="FileException"/>.
+    /// </summary>
+    [Fact]
+    public void DownloadError_IsCaughtWhereTheReleasesHttpRequestExceptionWas_ButNotAsAFileException()
+    {
+        HttpRequestException error = Assert.IsAssignableFrom<HttpRequestException>(new FileDownloadException(FileDownloadReason.Failed, 500));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, error.StatusCode);
+        Assert.False(typeof(FileException).IsAssignableFrom(typeof(FileDownloadException)));
+    }
+
+    [Theory]
+    [InlineData(FileDownloadReason.NotFound, 404, "itemNotFound", "30", "cannot download file: the file wasn't found (status 404, code itemNotFound). It may have been deleted or moved.")]
+    [InlineData(FileDownloadReason.Throttled, 429, null, null, "cannot download file: the request was throttled (status 429). Retry later.")]
+    [InlineData(FileDownloadReason.Throttled, 503, null, "30", "cannot download file: the request was throttled (status 503). Retry after 30 seconds.")]
+    [InlineData(FileDownloadReason.Throttled, 429, "activityLimitReached", "Wed, 11 Nov 2026 12:00:00 GMT", "cannot download file: the request was throttled (status 429, code activityLimitReached). Retry after Wed, 11 Nov 2026 12:00:00 GMT.")]
+    [InlineData(FileDownloadReason.Failed, 500, null, null, "cannot download file: the request failed (status 500).")]
+    [InlineData(FileDownloadReason.Failed, 502, "", "30", "cannot download file: the request failed (status 502).")]
+    public void DownloadError_SaysWhatTheFailureMeans_WithTheStatusAndCode(FileDownloadReason reason, int status, string? errorCode, string? retryAfter, string expected)
+    {
+        FileDownloadException error = new(reason, status, errorCode, retryAfter);
+
+        Assert.Equal(expected, error.Message);
+        Assert.Equal(reason, error.Reason);
+        Assert.Equal(status, error.Status);
+        Assert.Equal((HttpStatusCode)status, error.StatusCode);
+        Assert.Equal(errorCode, error.ErrorCode);
+        Assert.Equal(retryAfter, error.RetryAfter);
+    }
+
+    [Fact]
+    public void DownloadError_LeavesTheReasonAndStatusUnset_WhenBuiltWithoutThem()
+    {
+        InvalidOperationException cause = new("not-a-real-failure");
+        FileDownloadException[] errors = [new(), new("not-a-real-message"), new("not-a-real-message", cause)];
+
+        Assert.All(errors, error =>
+        {
+            Assert.Null(error.Reason);
+            Assert.Equal(0, error.Status);
+            Assert.Null(error.StatusCode);
+        });
+        Assert.Equal("cannot download file: the request failed", errors[0].Message);
+        Assert.Equal("not-a-real-message", errors[1].Message);
+        Assert.Same(cause, errors[2].InnerException);
     }
 }

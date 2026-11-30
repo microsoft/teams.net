@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
@@ -13,11 +15,13 @@ namespace IntegrationTests;
 /// structurally cannot reach: that <see cref="FileDownloader"/> is actually wired into the DI container the app
 /// builds, and that its byte-fetch contract holds against a real Microsoft endpoint over a real network.
 /// <para><b>What these do and do not prove.</b> High fidelity for the <em>contract</em> the downloader depends on:
-/// an https URL fetched with a plain unauthenticated GET, streamed with <c>ResponseHeadersRead</c>, returning bytes
-/// or a clean 401. Low fidelity for <em>provenance</em>: these URLs are not Teams <c>tempauth</c> URLs, because no
-/// automated route mints one. **These must never be described as end-to-end file receive.** Manual e2e remains the
-/// only evidence for that.</para>
-/// <para>Graph is used purely as a conveniently stable first-party HTTP endpoint. No token is sent and no Graph
+/// an https URL fetched with a plain GET, streamed with <c>ResponseHeadersRead</c>, returning bytes or a clean 401.
+/// Low fidelity for <em>provenance</em>: these URLs are not Teams download URLs, because no automated route mints one.
+/// Most of these send no token. Their URLs that should be sent carry the query parameter of a pre-authorized URL only because,
+/// without a SharePoint token, the downloader sends nothing else. Graph ignores it. The expiry tests send a placeholder
+/// token instead, which Graph rejects. **These must never be described as end-to-end file receive.** Manual e2e
+/// remains the only evidence for that.</para>
+/// <para>Graph is used purely as a conveniently stable first-party HTTP endpoint. No real token is sent and no Graph
 /// application permission is required, so these run wherever the rest of the suite runs.</para>
 /// </summary>
 public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
@@ -33,14 +37,54 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
     }
 
     // Public, unauthenticated, returns real bytes with a real content-type. Stands in for the "URL that serves the
-    // file" half of the contract.
-    private static readonly Uri PublicBytesUrl = new("https://graph.microsoft.com/v1.0/$metadata");
+    // file" half of the contract. It carries the query parameter of a pre-authorized URL, so the downloader sends it
+    // without a SharePoint token.
+    private static readonly Uri PublicBytesUrl = new("https://graph.microsoft.com/v1.0/$metadata?tempauth=not-a-real-tempauth");
 
     // Requires auth, so an unauthenticated GET is a genuine 401 from a live Microsoft service. Stands in for an
-    // expired `tempauth` URL.
-    private static readonly Uri UnauthorizedUrl = new("https://graph.microsoft.com/v1.0/me");
+    // expired pre-authorized URL: it carries the same query parameter, with a stand-in grant that expired an hour ago.
+    private static readonly Uri UnauthorizedUrl = new($"https://graph.microsoft.com/v1.0/me?tempauth={GrantExpiringAt(-60 * 60)}");
+
+    // Needs a token and isn't pre-authorized, so the downloader sends it only with a SharePoint token. Graph rejects the
+    // placeholder token with a real 401 and a JSON error code. Stands in for a download URL that needs the bot's token.
+    private const string NeedsTokenUrl = "https://graph.microsoft.com/v1.0/me";
 
     private FileDownloader Downloader => _f.ServiceProvider.GetRequiredService<FileDownloader>();
+
+    // A stand-in grant whose expiry is `secondsFromNow` away. It carries only an `exp` claim, between filler segments.
+    internal static string GrantExpiringAt(int secondsFromNow)
+    {
+        string claims = JsonSerializer.Serialize(new
+        {
+            exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + secondsFromNow,
+        });
+        string claimsSegment = Convert.ToBase64String(Encoding.UTF8.GetBytes(claims))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        return string.Join('.', "x", claimsSegment, "x");
+    }
+
+    // Opens `downloadUrl` on a bot turn's personal message with a SharePoint credential that returns a placeholder
+    // token, and returns what it threw.
+    private async Task<TException> DownloadWithPlaceholderTokenAsync<TException>(Uri downloadUrl)
+        where TException : Exception
+    {
+        List<(string Scope, string TenantId)> requests = [];
+        SharePointCredential placeholder = new((scope, tenantId, _) =>
+        {
+            requests.Add((scope, tenantId));
+            return Task.FromResult<string?>("not-a-real-token");
+        });
+
+        TException ex = await Assert.ThrowsAsync<TException>(
+            () => Downloader.OpenIncomingFileStreamAsync(
+                ConversationType.Personal, downloadUrl, contentUrl: null, contentType: null, priorFetchSucceeded: false,
+                credential: null, attachmentStyle: null, botApiCredential: null, sharePointCredential: placeholder,
+                tenantId: "tenant-id", CancellationToken.None));
+
+        // Without a token the downloader would have stopped before sending, so this shows one was sent.
+        Assert.Equal(("https://graph.microsoft.com/.default", "tenant-id"), Assert.Single(requests));
+        return ex;
+    }
 
     // No Timeout: this one performs no I/O, and xUnit only supports Timeout on async tests.
     [Fact]
@@ -110,9 +154,84 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
 
     [Fact(Timeout = 15000)]
     [Trait("Category", "Files")]
+    public async Task OpenFileStream_MapsARealNotFoundResponseOntoFileDownload()
+    {
+        // An API version Graph doesn't have, so the live response is a 404 with a JSON error body.
+        Uri notFound = new("https://graph.microsoft.com/v9.9/$metadata?tempauth=not-a-real-tempauth");
+
+        FileDownloadException ex = await Assert.ThrowsAsync<FileDownloadException>(
+            () => Downloader.OpenFileStreamAsync(
+                ConversationType.Personal, notFound, contentType: null, priorFetchSucceeded: false, CancellationToken.None));
+
+        Assert.Equal(FileDownloadReason.NotFound, ex.Reason);
+        Assert.Equal(404, ex.Status);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, ex.StatusCode);
+        Assert.Equal("ResourceNotFound", ex.ErrorCode);
+
+        // The release threw HttpRequestException for this status, so existing catch blocks still see it.
+        Assert.IsAssignableFrom<HttpRequestException>(ex);
+        _output.WriteLine($"Live 404 mapped to FileDownloadException: {ex.Reason}, {ex.ErrorCode}");
+    }
+
+    [Fact(Timeout = 15000)]
+    [Trait("Category", "Files")]
+    public async Task OpenFileStream_StopsWithoutSendingAnything_WhenAUrlThatIsNotPreAuthorizedHasNoSharePointToken()
+    {
+        // This overload has no SharePoint credential. The `.invalid` host never resolves, so if the request were sent
+        // the test would see the HTTP client's name-resolution error instead.
+        Uri notPreAuthorized = new("https://files.invalid/personal/report.docx");
+
+        FileSharePointTokenException ex = await Assert.ThrowsAsync<FileSharePointTokenException>(
+            () => Downloader.OpenFileStreamAsync(
+                ConversationType.Personal, notPreAuthorized, contentType: null, priorFetchSucceeded: false, CancellationToken.None));
+
+        Assert.Equal(FileSharePointTokenReason.NoCredential, ex.Reason);
+        _output.WriteLine($"Stopped before the request: {ex.Reason}");
+    }
+
+    [Fact(Timeout = 15000)]
+    [Trait("Category", "Files")]
+    public async Task OpenFileStream_MapsARealUnauthorizedResponseOntoAccessDeniedForTheApp_WhenTheUrlsExpiryHasNotPassed()
+    {
+        FileAccessException ex = await DownloadWithPlaceholderTokenAsync<FileAccessException>(
+            new Uri($"{NeedsTokenUrl}?tempauth={GrantExpiringAt(60 * 60)}"));
+
+        // Sending the file again won't help, so it isn't FileUrlExpiredException. The error code comes from the live
+        // JSON body.
+        Assert.Equal(FileActor.App, ex.Actor);
+        Assert.Equal(401, ex.Status);
+        Assert.Equal("InvalidAuthenticationToken", ex.ErrorCode);
+        _output.WriteLine($"Live 401 mapped to FileAccessException: {ex.Actor}, {ex.ErrorCode}");
+    }
+
+    [Fact(Timeout = 15000)]
+    [Trait("Category", "Files")]
+    public async Task OpenFileStream_MapsARealUnauthorizedResponseOntoFileUrlExpired_WhenTheUrlsExpiryHasPassed()
+    {
+        FileUrlExpiredException ex = await DownloadWithPlaceholderTokenAsync<FileUrlExpiredException>(
+            new Uri($"{NeedsTokenUrl}?tempauth={GrantExpiringAt(-60 * 60)}"));
+
+        Assert.Equal(FileUrlExpiredReason.FirstFetch, ex.Reason);
+        _output.WriteLine($"Live 401 for a URL whose expiry has passed mapped to FileUrlExpiredException: {ex.Reason}");
+    }
+
+    [Fact(Timeout = 15000)]
+    [Trait("Category", "Files")]
+    public async Task OpenFileStream_MapsARealUnauthorizedResponseOntoAccessDeniedForTheApp_WhenTheUrlHasNoExpiry()
+    {
+        // Only a known expiry is reported as expired.
+        FileAccessException ex = await DownloadWithPlaceholderTokenAsync<FileAccessException>(new Uri(NeedsTokenUrl));
+
+        Assert.Equal(FileActor.App, ex.Actor);
+        Assert.Equal(401, ex.Status);
+        _output.WriteLine($"Live 401 for a URL with no expiry mapped to FileAccessException: {ex.Actor}, {ex.ErrorCode}");
+    }
+
+    [Fact(Timeout = 15000)]
+    [Trait("Category", "Files")]
     public async Task OpenFileStream_RejectsUnsupportedScopesAndNonHttpsUrls_BeforeAnyNetworkCall()
     {
-        // The call passes a pre-authorized URL in a group chat, which still has no validated route outside personal (the platform delivers files there only to an agentic user, each carrying just a contentUrl, and those open through Graph); this pins the current behaviour so it has to change deliberately rather than by accident.
+        // A bot reads a file from its pre-authorized URL only in personal scope, so a group chat throws; only an agentic user's turn reads files there, through Graph. This pins the current behaviour so it has to change deliberately rather than by accident.
         FileScopeNotSupportedException scopeEx = await Assert.ThrowsAsync<FileScopeNotSupportedException>(
             () => Downloader.OpenFileStreamAsync(
                 ConversationType.GroupChat, PublicBytesUrl, contentType: null, priorFetchSucceeded: false, CancellationToken.None));

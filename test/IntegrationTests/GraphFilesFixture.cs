@@ -51,6 +51,9 @@ public sealed class GraphFilesFixture : IAsyncLifetime, IDisposable, ITestOutput
     /// <summary>The Agentic User's Graph token, or <c>null</c> when acquisition failed.</summary>
     public string? AgentToken { get; private set; }
 
+    /// <summary>The configured Agentic User, or <c>null</c> when none is configured.</summary>
+    public AgenticIdentity? Identity { get; private set; }
+
     /// <summary>
     /// Permissions the acquired token actually carries, decoded here rather than read back from the SDK.
     /// <para>Decoding it independently is the point: <c>FileDownloader</c> branches on this claim, so a test that
@@ -136,6 +139,7 @@ public sealed class GraphFilesFixture : IAsyncLifetime, IDisposable, ITestOutput
             AgenticAppId = agenticAppId,
             AgenticAppBlueprintId = blueprintId
         };
+        Identity = identity;
 
         try
         {

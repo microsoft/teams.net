@@ -1,13 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
+
 using Microsoft.Teams.Apps.Schema;
 
 namespace Microsoft.Teams.Apps.Files;
 
 /// <summary>
-/// Base class for the diagnosable failures on the inbound-file path: an expired URL, an unsupported scope, a refused Graph read, and an inline image that was refused or could not be converted.
-/// <para>Lets a caller catch those with one <c>catch</c> clause, so a new one can be added without callers changing. A transport or service failure the SDK cannot attribute, such as a Graph 5xx, is not one of these and surfaces as an <see cref="HttpRequestException"/>.</para>
+/// Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, a download URL that isn't on SharePoint or OneDrive, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
+/// <para>Lets a caller catch those with one <c>catch</c> clause, so a new one can be added without callers changing. Every <c>401</c> or <c>403</c> on a file download is one of these.</para>
+/// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and a read through Graph or an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
 /// </summary>
 public class FileException : Exception
 {
@@ -61,7 +64,7 @@ public enum FileActor
 /// </summary>
 public enum FileUrlExpiredReason
 {
-    /// <summary>The first fetch came after the URL lapsed, so no bytes were retrieved. There is no recovery: the URL carried its own credential, and the SDK does not fall back to Graph with an app identity. The file has to be sent again.</summary>
+    /// <summary>The first fetch came after the URL expired, so no bytes were retrieved. There is no recovery: the SDK does not retry with another identity or read the file through Graph. The file has to be sent again.</summary>
     FirstFetch,
 
     /// <summary>Edge case. An earlier download succeeded, then a later re-fetch through the same handle lapsed. Avoid it by calling <c>DownloadAsync()</c> once and reusing the returned <see cref="DownloadedFile"/> rather than re-reading the handle.</summary>
@@ -70,7 +73,8 @@ public enum FileUrlExpiredReason
 
 /// <summary>
 /// Raised when an inbound file's short-lived download URL has expired and can no longer fetch bytes.
-/// <para>A personal file's pre-authorized <c>tempauth</c> download URL is valid only briefly. A fetch after it lapses gets a <c>401</c>/<c>403</c> from the platform. A handler that downloads once (and does not keep the handle) should not hit this.</para>
+/// <para>A personal file's short-lived download URL is valid only briefly, and a fetch after it lapses gets a <c>401</c> or <c>403</c>. After a <c>401</c> or <c>403</c> on a download URL, pre-authorized or not, the SDK reads the URL's expiry. When the bot sent no SharePoint token, this is thrown unless the expiry is still in the future. When it sent one, this is thrown only when the expiry has passed. Otherwise <see cref="FileAccessException"/> is thrown instead, with <see cref="FileAccessException.Actor"/> set to <see cref="FileActor.App"/>. A handler that downloads once (and does not keep the handle) should not hit this.</para>
+/// <para>A download that couldn't get a SharePoint token for a URL that needs one throws <see cref="FileSharePointTokenException"/> instead, without sending a request.</para>
 /// <para><see cref="Reason"/> distinguishes the two cases; see <see cref="FileUrlExpiredReason"/>.</para>
 /// </summary>
 public class FileUrlExpiredException : FileException
@@ -117,8 +121,183 @@ public class FileUrlExpiredException : FileException
 }
 
 /// <summary>
+/// Why a file download had no SharePoint token. See <see cref="FileSharePointTokenException"/>.
+/// </summary>
+public enum FileSharePointTokenReason
+{
+    /// <summary>The bot has no credential for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads. The bot needs a certificate, a federated identity credential or a managed identity.</summary>
+    NoCredential,
+
+    /// <summary>The token request failed or returned no token. The failure is the <see cref="Exception.InnerException"/>, which is <c>null</c> only when the request returned no token without failing. Common causes, though not the only ones, are that the bot's app has no service principal in the file's tenant, or that its certificate, federated identity credential or managed identity is missing, expired or doesn't match.</summary>
+    CredentialFailed,
+
+    /// <summary>Neither the file attachment nor the conversation has a tenant ID, so no token was requested.</summary>
+    NoTenant,
+
+    /// <summary>The only SharePoint token the bot could get was issued for a client secret, which SharePoint doesn't support for file downloads, so it wasn't sent. Configure a certificate, a federated identity credential or a managed identity for the bot.</summary>
+    ClientSecretToken,
+
+    /// <summary>The turn is from an agentic identity, which never sends the bot's SharePoint token, so only a pre-authorized download URL can be read.</summary>
+    AgenticIdentity,
+}
+
+/// <summary>
+/// Raised when a file download couldn't get a SharePoint token and its download URL isn't pre-authorized. No request is sent.
+/// <para>Only pre-authorized download URLs are fetched without a token. Any other download URL needs a token, so sending the file again won't help. Fix the cause in <see cref="Reason"/> instead.</para>
+/// </summary>
+public class FileSharePointTokenException : FileException
+{
+    /// <summary>Lets callers branch without string-matching the message. <c>null</c> when the reason was not specified. See <see cref="FileSharePointTokenReason"/>.</summary>
+    public FileSharePointTokenReason? Reason { get; }
+
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class with the specified reason and a default message.</summary>
+    /// <param name="reason">Why the download had no SharePoint token.</param>
+    public FileSharePointTokenException(FileSharePointTokenReason reason) : base(DefaultMessage(reason))
+    {
+        Reason = reason;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class with the specified reason, a default message, and the token request's failure.</summary>
+    /// <param name="reason">Why the download had no SharePoint token.</param>
+    /// <param name="innerException">The token request's failure.</param>
+    public FileSharePointTokenException(FileSharePointTokenReason reason, Exception innerException) : base(DefaultMessage(reason), innerException)
+    {
+        Reason = reason;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
+    public FileSharePointTokenException() : base("cannot download file: there's no SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent")
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class with a specified error message. <see cref="Reason"/> is left <c>null</c>.</summary>
+    /// <param name="message">The error message that describes the reason for the exception.</param>
+    public FileSharePointTokenException(string message) : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class with a specified error message and inner exception. <see cref="Reason"/> is left <c>null</c>.</summary>
+    /// <param name="message">The error message that describes the reason for the exception.</param>
+    /// <param name="innerException">The underlying exception that caused this exception.</param>
+    public FileSharePointTokenException(string message, Exception innerException) : base(message, innerException)
+    {
+    }
+
+    // Says why and what to fix. Never the URL, the tenant or a token: telemetry records this message on the download span.
+    // CS8524 is suppressed as in FileException.DescribeActor, so a new reason fails the build here rather than falling into a default arm.
+#pragma warning disable CS8524
+    private static string DefaultMessage(FileSharePointTokenReason reason) => reason switch
+    {
+        FileSharePointTokenReason.NoCredential => "cannot download file: the bot has no credential for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.",
+        FileSharePointTokenReason.CredentialFailed => "cannot download file: the bot couldn't get a SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent. The error's `InnerException` has the reason. Common causes: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.",
+        FileSharePointTokenReason.NoTenant => "cannot download file: neither the file attachment nor the conversation has a tenant ID, so the bot couldn't request a SharePoint token, and only pre-authorized download URLs are fetched without one. No request was sent.",
+        FileSharePointTokenReason.ClientSecretToken => "cannot download file: the SharePoint token came from a client secret, which SharePoint doesn't support for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. Configure a certificate, a federated identity credential or a managed identity for the bot.",
+        FileSharePointTokenReason.AgenticIdentity => "cannot download file: this turn is from an agentic identity, which never sends the bot's SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent.",
+    };
+#pragma warning restore CS8524
+}
+
+/// <summary>
+/// Why a sent download request failed. See <see cref="FileDownloadException"/>.
+/// </summary>
+public enum FileDownloadReason
+{
+    /// <summary><c>404</c>. The file may have been deleted or moved.</summary>
+    NotFound,
+
+    /// <summary><c>429</c>, or <c>503</c> with a <c>Retry-After</c> header. <see cref="FileDownloadException.RetryAfter"/> holds the header's value when it was given.</summary>
+    Throttled,
+
+    /// <summary>Any other status that isn't a success.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Raised when a request to a download URL was sent and got a status that isn't a success, other than a <c>401</c> or <c>403</c>. Those throw <see cref="FileUrlExpiredException"/> when the download URL is known to have expired, or <see cref="FileAccessException"/> otherwise.
+/// <para>Derives from <see cref="HttpRequestException"/>, and <see cref="HttpRequestException.StatusCode"/> is set. A <c>404</c>, <c>429</c>, or other error status threw <see cref="HttpRequestException"/> before, so an existing <c>catch (HttpRequestException)</c> still catches it. Like those, it isn't a <see cref="FileException"/>.</para>
+/// <para>Network failures aren't wrapped. They surface as the HTTP client's own exception.</para>
+/// </summary>
+public class FileDownloadException : HttpRequestException
+{
+    /// <summary>Lets callers branch without string-matching the message. <c>null</c> when the reason was not specified. See <see cref="FileDownloadReason"/>.</summary>
+    public FileDownloadReason? Reason { get; }
+
+    /// <summary>The response's HTTP status. <c>0</c> when it was not specified.</summary>
+    public int Status { get; }
+
+    /// <summary>The service's error code, from a JSON error body's <c>error.code</c>, when it had one.</summary>
+    public string? ErrorCode { get; }
+
+    /// <summary>The <c>Retry-After</c> header's value, either seconds or an HTTP date, when it was given.</summary>
+    public string? RetryAfter { get; }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with the reason, the response's status, the service's error code and the <c>Retry-After</c> value.</summary>
+    /// <param name="reason">Why the request failed.</param>
+    /// <param name="status">The response's HTTP status.</param>
+    /// <param name="errorCode">The service's error code, from a JSON error body's <c>error.code</c>.</param>
+    /// <param name="retryAfter">The <c>Retry-After</c> header's value.</param>
+    public FileDownloadException(
+        FileDownloadReason reason,
+        int status,
+        string? errorCode = null,
+        string? retryAfter = null)
+        : base(DefaultMessage(reason, status, errorCode, retryAfter), null, (HttpStatusCode)status)
+    {
+        Reason = reason;
+        Status = status;
+        ErrorCode = errorCode;
+        RetryAfter = retryAfter;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
+    public FileDownloadException() : base("cannot download file: the request failed")
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with a specified error message. <see cref="Reason"/> is left <c>null</c>.</summary>
+    /// <param name="message">The error message that describes the reason for the exception.</param>
+    public FileDownloadException(string message) : base(message)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with a specified error message and inner exception. <see cref="Reason"/> is left <c>null</c>.</summary>
+    /// <param name="message">The error message that describes the reason for the exception.</param>
+    /// <param name="innerException">The underlying exception that caused this exception.</param>
+    public FileDownloadException(string message, Exception innerException) : base(message, innerException)
+    {
+    }
+
+    // Says what the failure means. Never the URL or the response body: telemetry records this message on the download span.
+    // CS8524 is suppressed as in FileException.DescribeActor, so a new reason fails the build here rather than falling into a default arm.
+#pragma warning disable CS8524
+    private static string DefaultMessage(FileDownloadReason reason, int status, string? errorCode, string? retryAfter)
+    {
+        string answer = string.IsNullOrEmpty(errorCode) ? $"status {status}" : $"status {status}, code {errorCode}";
+
+        return reason switch
+        {
+            FileDownloadReason.NotFound => $"cannot download file: the file wasn't found ({answer}). It may have been deleted or moved.",
+            FileDownloadReason.Throttled => $"cannot download file: the request was throttled ({answer}). {RetryAfterGuidance(retryAfter)}",
+            FileDownloadReason.Failed => $"cannot download file: the request failed ({answer}).",
+        };
+    }
+#pragma warning restore CS8524
+
+    /// <summary>When to retry a throttled download, from its <c>Retry-After</c> value: seconds or an HTTP date.</summary>
+    private static string RetryAfterGuidance(string? retryAfter)
+    {
+        if (string.IsNullOrEmpty(retryAfter))
+        {
+            return "Retry later.";
+        }
+
+        return retryAfter.All(char.IsAsciiDigit) ? $"Retry after {retryAfter} seconds." : $"Retry after {retryAfter}.";
+    }
+}
+
+/// <summary>
 /// Raised when file bytes are requested for a conversation scope whose download path is not implemented.
-/// <para><c>personal</c> (1:1) files download through either route. In <c>groupChat</c> and <c>channel</c> the platform delivers file attachments only to an agentic user, and they download only through Graph at this time. <c>ListAsync()</c> would still surface a pre-authorized <c>downloadUrl</c>, but <c>DownloadAsync()</c>/<c>StreamAsync()</c> throws, as it does for any other scope.</para>
+/// <para>On a bot's turn, <c>personal</c> (1:1) files download from their <c>downloadUrl</c>. On an agentic user's turn, files download through Graph in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. Everything else throws.</para>
 /// </summary>
 public class FileScopeNotSupportedException : FileException
 {
@@ -223,7 +402,8 @@ public class FileCredentialException : FileException
 
 /// <summary>
 /// Raised when the identity used was refused by the storage service.
-/// <para>Distinct from <see cref="FileUrlExpiredException"/>, which is terminal: a pre-authorized URL lapsed, and the SDK does not resolve those bytes another way even when a <c>contentUrl</c> and a Graph credential are both present. This exception means the Graph route was the one that failed, refused by the service after the request was made.</para>
+/// <para>Distinct from <see cref="FileUrlExpiredException"/>, which is terminal: a download URL lapsed, and the SDK does not resolve those bytes another way even when a <c>contentUrl</c> and a Graph credential are both present. This exception means the request was refused by the service after it was made, with a URL that wasn't known to have expired.</para>
+/// <para>Graph's <c>401</c> and <c>403</c> throw this, with <see cref="Actor"/> naming the identity Graph was read as. So does SharePoint's <c>401</c> or <c>403</c> on a download URL whose expiry is still in the future, or, when the bot sent its SharePoint token, can't be read, with <see cref="Actor"/> set to <see cref="FileActor.App"/>, because the bot reads download URLs as its own app. When the URL hasn't expired, sending the file again likely won't help. A download URL's other statuses that aren't a success throw <see cref="FileDownloadException"/>.</para>
 /// </summary>
 public class FileAccessException : FileException
 {
@@ -238,6 +418,9 @@ public class FileAccessException : FileException
     /// <para>A <c>403</c> covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with <c>403</c>, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.</para>
     /// </summary>
     public string? Details { get; }
+
+    /// <summary>SharePoint's error code, from a JSON error body's <c>error.code</c>, when a download URL was refused and the body gave one. <c>null</c> otherwise.</summary>
+    public string? ErrorCode { get; }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with the status Graph returned, the identity the fetch was attempted as, and whatever the service said.</summary>
     /// <param name="status">The HTTP status Graph returned.</param>
@@ -256,6 +439,35 @@ public class FileAccessException : FileException
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class. <see cref="Status"/> is left <c>0</c>.</summary>
     public FileAccessException() : base("cannot fetch file bytes through Graph: access was denied")
     {
+    }
+
+    /// <summary>A refusal of a download URL that wasn't known to have expired, carrying SharePoint's error code, when it gave one, as <see cref="ErrorCode"/>.</summary>
+    private FileAccessException(string message, int status, FileActor actor, string? errorCode) : base(message)
+    {
+        Status = status;
+        Actor = actor;
+        ErrorCode = errorCode;
+    }
+
+    /// <summary>
+    /// SharePoint answered <c>401</c> or <c>403</c> for a download URL whose expiry is still in the future, or, when the bot's token was sent, can't be read. The bot reads download URLs as its own app, so the identity refused is <see cref="FileActor.App"/>.
+    /// <para>The message never names the URL: telemetry records it on the download span.</para>
+    /// </summary>
+    /// <param name="status">The HTTP status SharePoint returned.</param>
+    /// <param name="errorCode">SharePoint's error code, when its body gave one.</param>
+    /// <param name="expiryKnown"><c>true</c> when the URL's expiry was read and is still in the future, <c>false</c> when it can't be read.</param>
+    internal static FileAccessException DownloadUrlRefused(int status, string? errorCode, bool expiryKnown)
+    {
+        string answer = string.IsNullOrEmpty(errorCode) ? $"status {status}" : $"status {status}, code {errorCode}";
+        string guidance = expiryKnown
+            ? "The download URL hasn't expired, so sending the file again likely won't help."
+            : "The download URL's expiry couldn't be read, so it isn't known to have expired. If the file wasn't sent recently, it may have to be sent again.";
+
+        return new FileAccessException(
+            $"cannot download file: SharePoint refused the request for {DescribeActor(FileActor.App)} ({answer}). {guidance}",
+            status,
+            FileActor.App,
+            errorCode);
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with a specified error message. <see cref="Status"/> is left <c>0</c>.</summary>

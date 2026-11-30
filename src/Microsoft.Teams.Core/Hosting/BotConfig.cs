@@ -88,6 +88,11 @@ public sealed class BotConfig
     internal IConfigurationSection? MsalConfigurationSection { get; set; }
 
     /// <summary>
+    /// Whether the settings came from the legacy "Teams" section, which maps to a single client secret and can't hold anything else.
+    /// </summary>
+    internal bool FromLegacyTeamsSection { get; set; }
+
+    /// <summary>
     /// Gets a value indicating whether this configuration uses User-Assigned Managed Identity (UMI) for authentication.
     /// Returns true when no ClientCredentials are configured in the section.
     /// </summary>
@@ -148,6 +153,7 @@ public sealed class BotConfig
             GraphBaseUrl = ResolveAbsoluteUri(botFrameworkSection, "GraphBaseUrl", DefaultGraphBaseUrl),
             DangerouslyAllowUnauthenticatedRequests = dangerouslyAllowUnauthenticatedRequests,
             MsalConfigurationSection = section,
+            FromLegacyTeamsSection = usingLegacyTeamsSection,
             SectionName = sectionName
         };
 

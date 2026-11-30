@@ -175,7 +175,7 @@ public class FileDownloaderInlineTests
         RecordingHandler handler = new(HttpStatusCode.OK, Png);
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
+            () => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
                 ConversationType.Personal,
                 downloadUrl: null,
                 contentUrl: new Uri("http://smba.trafficmanager.net/amer/v3/attachments/a1/views/original"),
@@ -184,6 +184,8 @@ public class FileDownloaderInlineTests
                 credential: null,
                 AttachmentStyle.InlineImage,
                 BotApi(),
+                sharePointCredential: null,
+                tenantId: null,
                 CancellationToken.None));
 
         Assert.Contains("must use https", error.Message, StringComparison.Ordinal);

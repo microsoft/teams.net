@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Text.RegularExpressions;
 
 namespace Microsoft.Teams.Apps.Diagnostics;
 
@@ -60,6 +61,11 @@ internal static class AppsTelemetry
     public static readonly Counter<long> OAuthErrors =
         Meter.CreateCounter<long>(Metrics.OAuthErrors, description: "Total OAuth flow operations that failed with an unexpected exception. Expected protocol fallbacks (HTTP 404/400/412 from the Token Service) are not counted here; they are recorded as oauth.result=failure on teams.oauth.operations instead.");
 
+    // ── File instruments ─────────────────────────────────────────────────
+
+    public static readonly Counter<long> FilesDownloadRequests =
+        Meter.CreateCounter<long>(Metrics.FilesDownloadRequests, description: "Total requests the file helpers sent to a personal file's download URL, plus downloads stopped because there was no SharePoint token for a URL that isn't pre-authorized.");
+
     /// <summary>
     /// Span names used in the <see cref="AppsTelemetry"/> source.
     /// </summary>
@@ -69,6 +75,8 @@ internal static class AppsTelemetry
         public const string State = "state";
         public const string OAuth = "oauth";
         public const string Client = "client";
+        public const string AuthOutbound = "auth.outbound";
+        public const string FilesDownload = "files.download";
     }
 
     /// <summary>
@@ -102,6 +110,26 @@ internal static class AppsTelemetry
         public const string OAuthFailureCode = "oauth.failure.code";
         public const string OAuthCallbackInvoked = "oauth.callback.invoked";
         public const string InvokeResponseStatus = "invoke.response.status";
+
+        // Auth tags
+        public const string AuthFlow = "auth.flow";
+        public const string AuthScope = "auth.scope";
+        public const string AuthCredentialUse = "auth.credential.use";
+        public const string AuthCredentialKind = "auth.credential.kind";
+        public const string AuthTenantSource = "auth.tenant.source";
+        public const string AuthTokenResult = "auth.token.result";
+        public const string AuthErrorCode = "auth.error.code";
+
+        // File download tags. Never the URL, which can carry a credential of its own.
+        public const string FilesDownloadToken = "files.download.token";
+        public const string FilesDownloadNoTokenReason = "files.download.no_token_reason";
+        public const string FilesDownloadUrlPreAuthorized = "files.download.url.pre_authorized";
+        public const string FilesDownloadUrlExpired = "files.download.url.expired";
+        public const string FilesDownloadStopped = "files.download.stopped";
+        public const string FilesDownloadErrorReason = "files.download.error_reason";
+        // On the span only, never the counter, whose tags have to stay low-cardinality.
+        public const string FilesDownloadErrorCode = "files.download.error_code";
+        public const string HttpResponseStatusCode = "http.response.status_code";
     }
 
     public static class Metrics
@@ -121,6 +149,9 @@ internal static class AppsTelemetry
         public const string OAuthOperations = "teams.oauth.operations";
         public const string OAuthOperationDuration = "teams.oauth.operation.duration";
         public const string OAuthErrors = "teams.oauth.errors";
+
+        // File metrics
+        public const string FilesDownloadRequests = "teams.files.download.requests";
     }
 
     /// <summary>
@@ -141,6 +172,107 @@ internal static class AppsTelemetry
     {
         public const string Team = "team";
         public const string Meeting = "meeting";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.AuthFlow"/> tag.
+    /// </summary>
+    public static class AuthFlows
+    {
+        public const string AppOnly = "app_only";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.AuthCredentialUse"/> tag.
+    /// </summary>
+    public static class AuthCredentialUses
+    {
+        /// <summary>The credential the file helpers use for the SharePoint token.</summary>
+        public const string SharePoint = "sharepoint";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.AuthTenantSource"/> tag: where the tenant the SharePoint token was requested in came from.
+    /// </summary>
+    public static class AuthTenantSources
+    {
+        public const string Attachment = "attachment";
+        public const string Conversation = "conversation";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.AuthTokenResult"/> tag.
+    /// </summary>
+    public static class AuthTokenResults
+    {
+        /// <summary>A token was returned.</summary>
+        public const string Acquired = "acquired";
+        /// <summary>The request completed without a token.</summary>
+        public const string None = "none";
+        /// <summary>The request threw.</summary>
+        public const string Failed = "failed";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.FilesDownloadToken"/> tag.
+    /// </summary>
+    public static class FilesDownloadTokens
+    {
+        public const string Sent = "sent";
+        public const string NotSent = "not_sent";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.FilesDownloadNoTokenReason"/> tag: why a file download had no SharePoint token.
+    /// </summary>
+    public static class FilesDownloadNoTokenReasons
+    {
+        /// <summary>The bot has no credential for file downloads.</summary>
+        public const string NoCredential = "no_credential";
+        /// <summary>The credential returned no token or threw.</summary>
+        public const string CredentialFailed = "credential_failed";
+        /// <summary>The only token the credential gave was issued for a client secret, which SharePoint doesn't support for file downloads, so it wasn't sent.</summary>
+        public const string ClientSecretToken = "client_secret_token";
+        /// <summary>Neither the attachment nor the conversation has a tenant.</summary>
+        public const string NoTenant = "no_tenant";
+        /// <summary>The turn is from an agentic identity, which never sends the bot's SharePoint token.</summary>
+        public const string AgenticIdentity = "agentic_identity";
+        /// <summary>The download URL isn't on SharePoint or OneDrive, so the token acquired for it wasn't sent.</summary>
+        public const string NotSharePoint = "not_sharepoint";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.FilesDownloadErrorReason"/> tag: why a sent file download request failed.
+    /// </summary>
+    public static class FilesDownloadErrorReasons
+    {
+        /// <summary>The download URL expired.</summary>
+        public const string Expired = "expired";
+        /// <summary>SharePoint refused a download URL that hasn't expired.</summary>
+        public const string Refused = "refused";
+        /// <summary><c>404</c>.</summary>
+        public const string NotFound = "not_found";
+        /// <summary><c>429</c>, or <c>503</c> with <c>Retry-After</c>.</summary>
+        public const string Throttled = "throttled";
+        /// <summary>Any other status that isn't a success.</summary>
+        public const string Failed = "failed";
+        /// <summary>The caller cancelled the download before a response arrived.</summary>
+        public const string Cancelled = "cancelled";
+        /// <summary>The request failed before a response arrived, such as a connection failure or a timeout.</summary>
+        public const string Network = "network";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.FilesDownloadUrlExpired"/> tag: a refused download URL's expiry. A string, because <see cref="Unknown"/> isn't a boolean.
+    /// </summary>
+    public static class FilesDownloadUrlExpiry
+    {
+        /// <summary>The URL's expiry has passed: it is now or earlier, by the bot's clock.</summary>
+        public const string Expired = "true";
+        /// <summary>The URL's expiry is still in the future, by the bot's clock.</summary>
+        public const string Fresh = "false";
+        /// <summary>The URL's expiry can't be read.</summary>
+        public const string Unknown = "unknown";
     }
 
     /// <summary>
@@ -209,4 +341,32 @@ internal static class AppsTelemetry
     /// (e.g., <c>connection_status</c> returns the status of every registered OAuth connection).
     /// </summary>
     public const string OAuthAllConnections = "all";
+
+    private static readonly Regex s_entraErrorCode = new(@"\bAADSTS\d+\b", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    /// <summary>
+    /// The first Entra error code, such as <c>AADSTS700016</c>, in an exception's message or the messages of its inner exceptions, for the
+    /// <see cref="Tags.AuthErrorCode"/> tag. <c>null</c> when there's none.
+    /// </summary>
+    internal static string? EntraErrorCodeOf(Exception? exception)
+    {
+        for (int depth = 0; exception is not null && depth < 5; depth++, exception = exception.InnerException)
+        {
+            try
+            {
+                Match match = s_entraErrorCode.Match(exception.Message);
+
+                if (match.Success)
+                {
+                    return match.Value;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
 }

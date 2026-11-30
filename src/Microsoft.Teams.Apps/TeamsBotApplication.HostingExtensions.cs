@@ -158,12 +158,17 @@ public static class TeamsBotApplicationHostingExtensions
 
         services.AddBotHttpClient(nameof(ApiClient), botConfig);
 
-        // Typed client for file downloads. Deliberately separate from the ApiClient's: a file download URL embeds its
-        // own `tempauth` credential, so the request must not carry bot credentials.
-        // Redirects are followed by FileRedirectHandler rather than the primary handler, which would drop the caller's Authorization even on a hop back to the same host.
+        // Typed client for file downloads. Deliberately separate from the ApiClient's: the client's own token is for the
+        // Bot API and must not reach file storage; each file path sets its own Authorization per request.
+        // Redirects are followed by FileRedirectHandler rather than the primary handler, which would drop the caller's
+        // Authorization even on a hop back to the same host.
+        // Every header value is redacted in its logs, because its requests can carry the bot's SharePoint token, a
+        // Graph token, or the Bot API token for inline images. .NET 8 logs header values at Trace unless the client
+        // redacts them.
         services.AddHttpClient<Files.FileDownloader>()
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
-            .AddHttpMessageHandler(() => new Files.FileRedirectHandler());
+            .AddHttpMessageHandler(() => new Files.FileRedirectHandler())
+            .RedactLoggedHeaders(static _ => true);
 
         services.AddTeamsApiClient(nameof(ApiClient));
 
