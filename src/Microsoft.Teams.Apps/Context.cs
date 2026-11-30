@@ -440,6 +440,7 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
         // A message answering a targeted inbound message is targeted at its sender unless the caller chose a recipient.
         // This works on a copy so the caller's activity is left as it was.
         if (activity is MessageActivityInput message
+            && message.Type == TeamsActivityTypes.Message
             && message.Recipient is null
             && message.Id is null
             && Activity.Recipient?.IsTargeted == true

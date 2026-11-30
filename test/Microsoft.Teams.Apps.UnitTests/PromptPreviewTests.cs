@@ -181,6 +181,22 @@ public class PromptPreviewTests
     }
 
     [Fact]
+    public async Task SendActivityAsync_StaysPublic_WhenOutboundIsNotAMessage()
+    {
+        TestHarness harness = CreateHarness();
+        CaptureSlot captured = SetupCapture(harness);
+
+        MessageActivity inbound = BuildInbound(targetedInbound: true, inboundId: "1772129782775", convType: ConversationTypes.GroupChat);
+        Context<MessageActivity> ctx = new(harness.App, inbound);
+
+        await ctx.SendAsync(new MessageActivityInput { Type = TeamsActivityTypes.Typing });
+
+        Assert.NotNull(captured.Value);
+        Assert.False(captured.IsTargeted);
+        Assert.Null(captured.Value!.Recipient);
+    }
+
+    [Fact]
     public async Task SendActivityAsync_StaysPublic_WhenCallerSetsAnUntargetedRecipient()
     {
         TestHarness harness = CreateHarness();
