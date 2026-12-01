@@ -151,6 +151,28 @@ public partial class FileDownloaderSharePointTests
         Assert.Equal(expected, requests.SingleRequest());
     }
 
+    /// <summary>A token issued for a client secret isn't sent by design, so the token request is recorded as none rather than failed, and its span isn't an error.</summary>
+    [Fact]
+    public async Task RecordsAClientSecretsTokenAsNone_NotFailed()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        SharePointCredential credential = new(
+            (_, _, _) => Task.FromException<string?>(new SharePointClientSecretTokenException()),
+            conversationTenantId: null,
+            () => Task.FromResult<string?>(Certificate));
+
+        await using OpenedFileStream opened = await OpenAsync(new RecordingHandler(), credential, FileTenant, PreAuthorizedUrl);
+
+        Activity outbound = Assert.Single(capture.AuthOutbound());
+        Assert.Equal(OutboundTags(AppsTelemetry.AuthTenantSources.Attachment, AppsTelemetry.AuthTokenResults.None), TagsOf(outbound));
+        Assert.Equal(ActivityStatusCode.Unset, outbound.Status);
+        Assert.Empty(outbound.Events);
+        Dictionary<string, object?> expected = DownloadTags(AppsTelemetry.FilesDownloadTokens.NotSent, AppsTelemetry.FilesDownloadNoTokenReasons.ClientSecretToken, preAuthorized: true);
+        Assert.Equal(expected, TagsOf(Assert.Single(capture.FilesDownload())));
+        Assert.Equal(expected, requests.SingleRequest());
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]

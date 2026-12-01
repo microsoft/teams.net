@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Teams.Apps.Diagnostics;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
 using Xunit.Abstractions;
@@ -18,8 +20,8 @@ namespace IntegrationTests;
 /// an https URL fetched with a plain GET, streamed with <c>ResponseHeadersRead</c>, returning bytes or a clean 401.
 /// Low fidelity for <em>provenance</em>: these URLs are not Teams download URLs, because no automated route mints one.
 /// Most of these send no token. Their URLs that should be sent carry the query parameter of a pre-authorized URL only because,
-/// without a SharePoint token, the downloader sends nothing else. Graph ignores it. The expiry tests send a placeholder
-/// token instead, which Graph rejects. **These must never be described as end-to-end file receive.** Manual e2e
+/// without a SharePoint token, the downloader sends nothing else. Graph ignores it. The expiry tests send a stand-in
+/// SharePoint token instead, which Graph rejects. **These must never be described as end-to-end file receive.** Manual e2e
 /// remains the only evidence for that.</para>
 /// <para>Graph is used purely as a conveniently stable first-party HTTP endpoint. No real token is sent and no Graph
 /// application permission is required, so these run wherever the rest of the suite runs.</para>
@@ -63,8 +65,17 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
         return string.Join('.', "x", claimsSegment, "x");
     }
 
-    // Opens `downloadUrl` on a bot turn's personal message with a SharePoint credential that returns a placeholder
-    // token, and returns what it threw.
+    // A stand-in SharePoint token: an unsigned JWT whose `aud` is SharePoint's app ID, so the downloader sends it. Graph rejects it.
+    internal static string SharePointTokenStandIn()
+    {
+        static string Segment(object value) => Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(value))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        return string.Join('.', Segment(new { alg = "none", typ = "JWT" }), Segment(new { aud = "00000003-0000-0ff1-ce00-000000000000" }), string.Empty);
+    }
+
+    // Opens `downloadUrl` on a bot turn's personal message with a SharePoint credential that returns a stand-in
+    // SharePoint token, and returns what it threw.
     private async Task<TException> DownloadWithPlaceholderTokenAsync<TException>(Uri downloadUrl)
         where TException : Exception
     {
@@ -72,8 +83,30 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
         SharePointCredential placeholder = new((scope, tenantId, _) =>
         {
             requests.Add((scope, tenantId));
-            return Task.FromResult<string?>("not-a-real-token");
+            return Task.FromResult<string?>(SharePointTokenStandIn());
         });
+
+        // The test collections don't run in parallel, so every download request counted here is this test's.
+        List<object?> tokenTags = [];
+        using MeterListener listener = new();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument == AppsTelemetry.FilesDownloadRequests)
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            foreach (KeyValuePair<string, object?> tag in tags)
+            {
+                if (tag.Key == AppsTelemetry.Tags.FilesDownloadToken)
+                {
+                    tokenTags.Add(tag.Value);
+                }
+            }
+        });
+        listener.Start();
 
         TException ex = await Assert.ThrowsAsync<TException>(
             () => Downloader.OpenIncomingFileStreamAsync(
@@ -81,8 +114,10 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
                 credential: null, attachmentStyle: null, botApiCredential: null, sharePointCredential: placeholder,
                 tenantId: "tenant-id", CancellationToken.None));
 
-        // Without a token the downloader would have stopped before sending, so this shows one was sent.
         Assert.Equal(("https://graph.microsoft.com/.default", "tenant-id"), Assert.Single(requests));
+
+        // The request went with the token, not on the no-token path a pre-authorized URL also allows.
+        Assert.Equal(AppsTelemetry.FilesDownloadTokens.Sent, Assert.Single(tokenTags));
         return ex;
     }
 

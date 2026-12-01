@@ -314,7 +314,7 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
         SharePointCredential sharePointCredential = new((tokenScope, tenantId, _) =>
         {
             sharePointRequests.Add((tokenScope, tenantId));
-            return Task.FromResult<string?>("not-a-real-token");
+            return Task.FromResult<string?>(FilesIntegrationTests.SharePointTokenStandIn());
         });
 
         // The same endpoint the FilesIntegrationTests use for a live 401.

@@ -867,6 +867,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             throw;
         }
+        catch (Core.Hosting.SharePointClientSecretTokenException ex)
+        {
+            // Not a failure to get a token: the token provider got only a token issued for a client secret, which SharePoint doesn't support for file downloads, and it warned once already.
+            span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.None);
+            _logger.LogDebug("files: the SharePoint token was issued for a client secret, so it isn't sent");
+            return (null, FileSharePointTokenReason.ClientSecretToken, false, kind, ex);
+        }
 #pragma warning disable CA1031 // any acquisition failure is returned, and the caller decides whether the request can go without a token
         catch (Exception ex)
 #pragma warning restore CA1031
@@ -880,10 +887,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             span.RecordException(ex);
             _logger.LogDebug("files: could not acquire a SharePoint token: {Message}", ex.Message);
-
-            // The token provider got only a token issued for a client secret, which SharePoint doesn't support for file downloads, so it didn't return it.
-            FileSharePointTokenReason reason = ex is Core.Hosting.SharePointClientSecretTokenException ? FileSharePointTokenReason.ClientSecretToken : FileSharePointTokenReason.CredentialFailed;
-            return (null, reason, false, kind, ex);
+            return (null, FileSharePointTokenReason.CredentialFailed, false, kind, ex);
         }
     }
 
