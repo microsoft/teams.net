@@ -211,6 +211,7 @@ public partial class FileDownloaderSharePointTests
             botApiCredential: null,
             CredentialOfKind(Certificate),
             FileTenant,
+            teamsTurn: true,
             CancellationToken.None));
 
         Assert.Equal(FileUrlExpiredReason.Reread, error.Reason);
@@ -238,6 +239,7 @@ public partial class FileDownloaderSharePointTests
             botApiCredential: null,
             CredentialOfKind(Telemetry.AuthCredentialKinds.None),
             FileTenant,
+            teamsTurn: true,
             CancellationToken.None));
 
         Assert.Equal(priorFetchSucceeded ? FileUrlExpiredReason.Reread : FileUrlExpiredReason.FirstFetch, error.Reason);

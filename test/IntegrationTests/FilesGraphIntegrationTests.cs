@@ -331,6 +331,7 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
             botApiCredential: null,
             sharePointCredential: sharePointCredential,
             tenantId: Environment.GetEnvironmentVariable("AzureAd__TenantId"),
+            teamsTurn: true,
             CancellationToken.None);
 
         byte[] bytes = await DrainAsync(stream);

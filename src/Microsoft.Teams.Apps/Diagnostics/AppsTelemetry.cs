@@ -239,6 +239,8 @@ internal static class AppsTelemetry
         public const string AgenticIdentity = "agentic_identity";
         /// <summary>The download URL isn't on SharePoint or OneDrive, so the token acquired for it wasn't sent.</summary>
         public const string NotSharePoint = "not_sharepoint";
+        /// <summary>The turn isn't from Teams, so no SharePoint credential was built.</summary>
+        public const string NotTeams = "not_teams";
     }
 
     /// <summary>

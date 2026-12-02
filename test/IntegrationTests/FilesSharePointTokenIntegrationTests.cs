@@ -78,9 +78,11 @@ public class FilesSharePointTokenIntegrationTests
         using JsonDocument? claims = ClaimsOf(sent.Token);
         Assert.NotNull(claims);
 
+        // The downloader only sends a token whose `aud` is SharePoint's app ID, alone or followed by `/`.
         string? audience = StringClaim(claims.RootElement, "aud");
         Assert.True(
-            audience == SharePointAppId || string.Equals(audience?.TrimEnd('/'), root.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase),
+            string.Equals(audience, SharePointAppId, StringComparison.OrdinalIgnoreCase)
+                || (audience?.StartsWith(SharePointAppId + "/", StringComparison.OrdinalIgnoreCase) ?? false),
             $"the token's audience isn't SharePoint: {audience}");
         Assert.True(
             Guid.TryParse(StringClaim(claims.RootElement, "tid"), out Guid issuedIn) && issuedIn == tenant,

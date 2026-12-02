@@ -93,26 +93,40 @@ internal static class FilesCredential
     /// <summary>
     /// Build the credential that sends the bot's app-only SharePoint token to a personal file's download URL, for the current inbound activity.
     /// <para>Every agentic turn gets none, so the bot's app token is never sent on an agent's behalf. That includes an agentic user's turn whose recipient has no agentic IDs. An agentic user's files are read through Graph as the agentic user.</para>
+    /// <para>Only a Teams turn gets one, including a Teams sub-channel such as <c>msteams:COPILOT</c>. On any other channel the sender controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read.</para>
     /// <para>The token is resolved lazily, so a turn that never downloads a file never acquires one.</para>
     /// </summary>
+    /// <param name="channelId">The inbound activity's <c>channelId</c>.</param>
     /// <param name="agenticIdentity">The agentic identity on the inbound activity's recipient, or <c>null</c> for an ordinary bot.</param>
     /// <param name="agenticUserTurn">Whether the inbound activity is an agentic user's turn; see <see cref="IsAgenticUserTurn"/>.</param>
     /// <param name="tenantId">The activity's tenant, used when the attachment carries no <c>tenantId</c>.</param>
     /// <param name="getSharePointToken">Acquires the bot's SharePoint token for a scope in a tenant, or <c>null</c> when the bot has no credential for file downloads.</param>
     /// <param name="getSharePointCredentialKind">Resolves the kind of credential behind <paramref name="getSharePointToken"/>, for telemetry.</param>
     internal static SharePointCredential? SelectSharePoint(
+        string? channelId,
         AgenticIdentity? agenticIdentity,
         bool agenticUserTurn,
         string? tenantId,
         Func<string, string?, CancellationToken, Task<string?>> getSharePointToken,
         Func<Task<string?>> getSharePointCredentialKind)
     {
-        if (agenticIdentity is not null || agenticUserTurn)
+        if (!IsTeamsChannel(channelId) || agenticIdentity is not null || agenticUserTurn)
         {
             return null;
         }
 
         return new SharePointCredential(getSharePointToken, tenantId, getSharePointCredentialKind);
+    }
+
+    internal static bool IsTeamsChannel(string? channelId)
+    {
+        if (channelId is null)
+        {
+            return false;
+        }
+
+        int sub = channelId.IndexOf(':', StringComparison.Ordinal);
+        return (sub < 0 ? channelId : channelId[..sub]) == "msteams";
     }
 
     /// <summary>

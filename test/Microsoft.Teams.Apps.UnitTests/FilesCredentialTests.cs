@@ -266,7 +266,7 @@ public class FilesCredentialTests
         bool appTokenRequested = false;
         bool kindRequested = false;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint(Agentic, agenticUserTurn: true, "tenant-1", (_, _, _) =>
+        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", Agentic, agenticUserTurn: true, "tenant-1", (_, _, _) =>
         {
             appTokenRequested = true;
             return Token("sp-token");
@@ -288,7 +288,7 @@ public class FilesCredentialTests
         bool appTokenRequested = false;
         bool kindRequested = false;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint(null, agenticUserTurn: true, "tenant-1", (_, _, _) =>
+        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: true, "tenant-1", (_, _, _) =>
         {
             appTokenRequested = true;
             return Token("sp-token");
@@ -303,13 +303,41 @@ public class FilesCredentialTests
         Assert.False(kindRequested);
     }
 
+    [Theory]
+    [InlineData("webchat")]
+    [InlineData("directline")]
+    [InlineData("msteamsx")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void SharePoint_BuildsNone_OffTeams_BecauseTheSenderControlsTheAttachment(string? channelId)
+    {
+        bool appTokenRequested = false;
+
+        SharePointCredential? credential = FilesCredential.SelectSharePoint(channelId, null, agenticUserTurn: false, "tenant-1", (_, _, _) =>
+        {
+            appTokenRequested = true;
+            return Token("sp-token");
+        }, () => Kind("certificate"));
+
+        Assert.Null(credential);
+        Assert.False(appTokenRequested);
+    }
+
+    [Fact]
+    public void SharePoint_BuildsOne_OnATeamsSubChannel()
+    {
+        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams:COPILOT", null, agenticUserTurn: false, "tenant-1", (_, _, _) => Token("sp-token"), () => Kind("certificate"));
+
+        Assert.NotNull(credential);
+    }
+
     [Fact]
     public async Task SharePoint_CarriesTheConversationTenant_AndAcquiresTheAppTokenOnlyWhenAsked()
     {
         List<(string Scope, string? TenantId)> calls = [];
         int kindCalls = 0;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint(null, agenticUserTurn: false, "tenant-42", (scope, tenantId, _) =>
+        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: false, "tenant-42", (scope, tenantId, _) =>
         {
             calls.Add((scope, tenantId));
             return Token("sp-token");
@@ -334,7 +362,7 @@ public class FilesCredentialTests
     [Fact]
     public async Task SharePoint_ReportsNoToken_WhenTheAppHasNoCredentials()
     {
-        SharePointCredential? credential = FilesCredential.SelectSharePoint(null, agenticUserTurn: false, null, (_, _, _) => Token(null), () => Kind("none"));
+        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: false, null, (_, _, _) => Token(null), () => Kind("none"));
 
         Assert.NotNull(credential);
         Assert.Null(await credential.GetTokenAsync(SharePointScope, "tenant-1"));

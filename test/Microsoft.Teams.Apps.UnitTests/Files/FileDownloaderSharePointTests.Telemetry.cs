@@ -98,6 +98,7 @@ public partial class FileDownloaderSharePointTests
             botApiCredential: null,
             CredentialOfKind(Certificate, calls: calls),
             FileTenant,
+            teamsTurn: true,
             CancellationToken.None);
 
         Assert.Empty(calls);

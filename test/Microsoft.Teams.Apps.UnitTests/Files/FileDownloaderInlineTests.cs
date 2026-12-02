@@ -186,6 +186,7 @@ public class FileDownloaderInlineTests
                 BotApi(),
                 sharePointCredential: null,
                 tenantId: null,
+                teamsTurn: true,
                 CancellationToken.None));
 
         Assert.Contains("must use https", error.Message, StringComparison.Ordinal);

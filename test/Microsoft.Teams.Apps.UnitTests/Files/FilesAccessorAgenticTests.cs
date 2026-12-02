@@ -57,9 +57,9 @@ public class FilesAccessorAgenticTests
 
     private static FileDownloadInfo WithDownloadUrl() => new() { DownloadUrl = new Uri(DownloadUrl), UniqueId = "odsp-unique-id", FileType = "pdf" };
 
-    private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal")
+    private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal", string? channelId = null)
     {
-        CoreActivity core = new() { Type = TeamsActivityTypes.Message };
+        CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = channelId };
         core.Properties["attachments"] = JsonSerializer.SerializeToElement(attachments);
 
         Conversation conversation = new("conv-1");
@@ -188,6 +188,21 @@ public class FilesAccessorAgenticTests
         Assert.Equal("bytes", (await file.DownloadAsync()).Text());
 
         Assert.Equal(new Uri(DownloadUrl), Assert.Single(handler.Calls));
+    }
+
+    [Fact]
+    public async Task StopsWithAFileException_AndNoRequest_WhenTheTurnIsntFromTeams()
+    {
+        RecordingHandler handler = new();
+        FileDownloadInfo content = new() { DownloadUrl = new Uri("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1"), FileType = "pdf" };
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: content)], channelId: "webchat"), Log, new FileDownloader(new HttpClient(handler)));
+
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        FileException error = await Assert.ThrowsAsync<FileException>(() => file.DownloadAsync());
+
+        Assert.Equal(typeof(FileException), error.GetType());
+        Assert.Contains("the turn isn't from Teams", error.Message, StringComparison.Ordinal);
+        Assert.Empty(handler.Calls);
     }
 
     // ==================== malformed attachments ====================

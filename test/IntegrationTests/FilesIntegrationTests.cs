@@ -112,7 +112,7 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
             () => Downloader.OpenIncomingFileStreamAsync(
                 ConversationType.Personal, downloadUrl, contentUrl: null, contentType: null, priorFetchSucceeded: false,
                 credential: null, attachmentStyle: null, botApiCredential: null, sharePointCredential: placeholder,
-                tenantId: "tenant-id", CancellationToken.None));
+                tenantId: "tenant-id", teamsTurn: true, CancellationToken.None));
 
         Assert.Equal(("https://graph.microsoft.com/.default", "tenant-id"), Assert.Single(requests));
 

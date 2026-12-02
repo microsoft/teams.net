@@ -87,6 +87,7 @@ public class FileDownloaderGraphTests
             botApiCredential: null,
             sharePointCredential: null,
             tenantId: null,
+            teamsTurn: true,
             CancellationToken.None);
 
     private static Task<OpenedFileStream> OpenPublicAsync(
@@ -356,6 +357,7 @@ public class FileDownloaderGraphTests
             botApiCredential: null,
             sharePoint,
             "file-tenant",
+            teamsTurn: true,
             CancellationToken.None);
 
         (Uri? url, string? authorization) = Assert.Single(handler.Calls);

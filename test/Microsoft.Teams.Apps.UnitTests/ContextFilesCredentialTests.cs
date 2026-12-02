@@ -92,7 +92,7 @@ public class ContextFilesCredentialTests
     /// <summary>An inbound message carrying one uploaded file, and optionally an agentic recipient. <paramref name="recipient"/> replaces the recipient when given.</summary>
     private static MessageActivity ActivityWith(bool agenticRecipient, ChannelAccount? recipient = null, bool withDownloadUrl = true)
     {
-        CoreActivity core = new() { Type = TeamsActivityTypes.Message };
+        CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = "msteams" };
 
         core.Properties["attachments"] = JsonSerializer.SerializeToElement<IList<TeamsAttachment>>(
         [

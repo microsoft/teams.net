@@ -103,6 +103,9 @@ public sealed class IncomingFile
     /// <summary>SharePoint credential for <see cref="DownloadUrl"/>, resolved at fetch time.</summary>
     internal SharePointCredential? SharePointCredential { get; init; }
 
+    /// <summary>Whether the turn is from Teams.</summary>
+    internal bool TeamsTurn { get; init; } = true;
+
     private bool _priorFetchSucceeded;
 
     /// <summary>Stream the bytes. Low-level primitive: returns the response body stream directly, single-consumption, not buffered or retained. Use for large files and pipelines (parse-as-you-go, pipe to disk). <see cref="DownloadAsync"/> is built on this. Uncapped: the consumer bounds it by how much it reads. Dispose the returned stream to release the underlying connection.</summary>
@@ -110,7 +113,7 @@ public sealed class IncomingFile
     public async Task<Stream> StreamAsync(CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader
-            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, cancellationToken)
+            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, TeamsTurn, cancellationToken)
             .ConfigureAwait(false);
         _priorFetchSucceeded = true;
         return opened;
@@ -121,7 +124,7 @@ public sealed class IncomingFile
     public async Task<DownloadedFile> DownloadAsync(CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader
-            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, cancellationToken)
+            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, TeamsTurn, cancellationToken)
             .ConfigureAwait(false);
         _priorFetchSucceeded = true;
 
@@ -174,7 +177,7 @@ public sealed class IncomingFile
     public async Task SaveAsAsync(string path, CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader
-            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, cancellationToken)
+            .OpenIncomingFileStreamAsync(Scope, DownloadUrl, ContentUrl, ContentType, _priorFetchSucceeded, Credential, AttachmentStyle, BotApiCredential, SharePointCredential, TenantId, TeamsTurn, cancellationToken)
             .ConfigureAwait(false);
         _priorFetchSucceeded = true;
 

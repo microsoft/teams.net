@@ -276,6 +276,7 @@ public sealed class FilesAccessor
             TenantId = content?.TenantId,
             Credential = _credential,
             SharePointCredential = _sharePointCredential,
+            TeamsTurn = FilesCredential.IsTeamsChannel(_activity.ChannelId),
         };
     }
 

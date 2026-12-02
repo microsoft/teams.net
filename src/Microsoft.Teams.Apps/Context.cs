@@ -76,8 +76,9 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
             Activity.Recipient?.GetAgenticIdentity(),
             Activity.ServiceUrl,
             TeamsBotApplication.GetBotApiTokenAsync),
-        // A personal file's download URL is sent the bot's app-only SharePoint token, except on an agentic turn.
+        // On a Teams turn other than an agentic one, a personal file's download URL is sent the bot's app-only SharePoint token.
         FilesCredential.SelectSharePoint(
+            Activity.ChannelId,
             Activity.Recipient?.GetAgenticIdentity(),
             agenticUserTurn,
             Activity.TenantId,

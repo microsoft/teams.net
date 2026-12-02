@@ -141,7 +141,8 @@ public partial class FileDownloaderSharePointTests
         ILogger<FileDownloader>? logger = null,
         GraphCredential? graphCredential = null,
         CancellationToken cancellationToken = default,
-        TimeSpan? errorBodyTimeout = null)
+        TimeSpan? errorBodyTimeout = null,
+        bool teamsTurn = true)
         => new FileDownloader(new HttpClient(handler), logger) { ErrorBodyTimeout = errorBodyTimeout ?? TimeSpan.FromSeconds(5) }.OpenIncomingFileStreamAsync(
             ConversationType.Personal,
             downloadUrl ?? DownloadUrl,
@@ -153,6 +154,7 @@ public partial class FileDownloaderSharePointTests
             botApiCredential: null,
             sharePointCredential,
             tenantId,
+            teamsTurn,
             cancellationToken);
 
     /// <summary>The SharePoint options the SDK binds for a bot with a certificate, as <see cref="BotTokenProvider"/> reads them.</summary>
@@ -209,6 +211,7 @@ public partial class FileDownloaderSharePointTests
                 botApiCredential: null,
                 Credential(calls: calls),
                 "file-tenant",
+                teamsTurn: true,
                 CancellationToken.None));
 
         Assert.Equal("cannot download personal file: no download URL is available", error.Message);
@@ -374,6 +377,33 @@ public partial class FileDownloaderSharePointTests
         Assert.Contains("no request was sent", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(DownloadUrl.Host, error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("file-tenant", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StopsTheDownload_WithAFileException_AndNoRequest_OffTeams()
+    {
+        using SpanCapture capture = new();
+        RecordingHandler handler = new();
+
+        // Not a problem with the bot's credential, so it's the base exception rather than FileSharePointTokenException.
+        FileException error = await Assert.ThrowsAsync<FileException>(() => OpenAsync(handler, sharePointCredential: null, "file-tenant", teamsTurn: false));
+
+        Assert.Equal(typeof(FileException), error.GetType());
+        Assert.Empty(handler.Calls);
+        Assert.Contains("the turn isn't from Teams", error.Message, StringComparison.Ordinal);
+        System.Diagnostics.Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(AppsTelemetry.FilesDownloadNoTokenReasons.NotTeams, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
+        Assert.Equal(AppsTelemetry.FilesDownloadTokens.NotSent, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadToken));
+    }
+
+    [Fact]
+    public async Task SendsAPreAuthorizedUrlWithoutAToken_OffTeams()
+    {
+        RecordingHandler handler = new();
+
+        await using OpenedFileStream opened = await OpenAsync(handler, sharePointCredential: null, "file-tenant", PreAuthorizedUrl, teamsTurn: false);
+
+        Assert.Null(Assert.Single(handler.Calls).Authorization);
     }
 
     /// <summary>A token whose audience isn't SharePoint, as one for a download URL on another host would be, is never sent, and the download stops before any request.</summary>
