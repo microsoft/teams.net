@@ -105,22 +105,18 @@ public class FileErrorsTests
     }
 
     [Theory]
-    [InlineData(FileSharePointTokenReason.NoCredential, "SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.")]
-    [InlineData(FileSharePointTokenReason.CredentialFailed, "The error's `InnerException` has the reason. Common causes: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.")]
-    [InlineData(FileSharePointTokenReason.NoTenant, "neither the file attachment nor the conversation has a tenant ID")]
-    [InlineData(FileSharePointTokenReason.ClientSecretToken, "the SharePoint token came from a client secret, which SharePoint doesn't support for file downloads")]
-    [InlineData(FileSharePointTokenReason.AgenticIdentity, "this turn is from an agentic identity, which never sends the bot's SharePoint token")]
-    public void SharePointTokenError_SaysWhyThereWasNoToken_AndThatNothingWasSent(FileSharePointTokenReason reason, string why)
+    [InlineData(FileSharePointTokenReason.NoCredential, "cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads")]
+    [InlineData(FileSharePointTokenReason.CredentialFailed, "cannot download file: couldn't get a SharePoint token; see InnerException")]
+    [InlineData(FileSharePointTokenReason.ClientSecretToken, "cannot download file: the SDK got a client-secret token, which SharePoint doesn't accept for downloads")]
+    [InlineData(FileSharePointTokenReason.UnexpectedActivity, "cannot download file: unexpected activity")]
+    public void SharePointTokenError_SaysWhyThereWasNoToken(FileSharePointTokenReason reason, string message)
     {
         InvalidOperationException cause = new("not-a-real-failure");
         FileSharePointTokenException error = new(reason);
         FileSharePointTokenException withCause = new(reason, cause);
 
         Assert.Equal(reason, error.Reason);
-        Assert.StartsWith("cannot download file: ", error.Message, StringComparison.Ordinal);
-        Assert.Contains(why, error.Message, StringComparison.Ordinal);
-        Assert.Contains("only pre-authorized download URLs are fetched without", error.Message, StringComparison.Ordinal);
-        Assert.Contains("no request was sent", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(message, error.Message);
         Assert.Equal(reason, withCause.Reason);
         Assert.Equal(error.Message, withCause.Message);
         Assert.Same(cause, withCause.InnerException);

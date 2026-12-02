@@ -104,6 +104,35 @@ public sealed class BotTokenProvider(
             .ConfigureAwait(false));
     }
 
+    /// <summary>
+    /// Acquire an app-only token for an agentic app instance, as itself: the app's credentials get a token exchange assertion for the agentic app instance, which then uses it to get its own token for the scope.
+    /// <para>Internal: only the file helpers use it, to send an agentic app instance's own SharePoint token to a personal file's download URL. The bot's token is never used in its place.</para>
+    /// </summary>
+    /// <param name="agenticAppId">The agentic app instance's agentic app ID. Returns <c>null</c> when it is empty.</param>
+    /// <param name="scope">The resource scope to request, e.g. <c>https://contoso.sharepoint.com/.default</c>.</param>
+    /// <param name="tenantId">Tenant to acquire against. Pass the tenant the file lives in. <c>null</c> leaves the configured authority alone.</param>
+    /// <param name="cancellationToken">A token to cancel the acquisition.</param>
+    /// <returns>The bearer token without its scheme prefix, or <c>null</c> when there is no agentic app ID.</returns>
+    internal async Task<string?> GetAgenticAppTokenAsync(string agenticAppId, string scope, string? tenantId = null, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(agenticAppId))
+        {
+            return null;
+        }
+
+        AuthorizationHeaderProviderOptions options = CreateOptions(OptionsName, managedIdentityOptions, out _);
+        options.WithAgentIdentity(agenticAppId);
+
+        if (!string.IsNullOrEmpty(tenantId))
+        {
+            options.AcquireTokenOptions.Tenant = tenantId;
+        }
+
+        return StripScheme(await _authorizationHeaderProvider
+            .CreateAuthorizationHeaderForAppAsync(scope, options, cancellationToken)
+            .ConfigureAwait(false));
+    }
+
     private string OptionsName => authenticationOptionsName ?? BotConfig.DefaultSectionName;
 
     /// <summary>

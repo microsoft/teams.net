@@ -8,7 +8,7 @@ using Microsoft.Teams.Apps.Schema;
 namespace Microsoft.Teams.Apps.Files;
 
 /// <summary>
-/// Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, a download URL that isn't on SharePoint or OneDrive, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
+/// Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
 /// <para>Lets a caller catch those with one <c>catch</c> clause, so a new one can be added without callers changing. Every <c>401</c> or <c>403</c> on a file download is one of these.</para>
 /// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and a read through Graph or an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
 /// </summary>
@@ -125,20 +125,17 @@ public class FileUrlExpiredException : FileException
 /// </summary>
 public enum FileSharePointTokenReason
 {
-    /// <summary>The bot has no credential for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads. The bot needs a certificate, a federated identity credential or a managed identity.</summary>
+    /// <summary>The bot has no certificate, federated identity credential or managed identity for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads. Also the reason when an obsolete <c>FileDownloader.OpenFileStreamAsync</c> overload is used, because those send no SharePoint token.</summary>
     NoCredential,
 
     /// <summary>The token request failed or returned no token. The failure is the <see cref="Exception.InnerException"/>, which is <c>null</c> only when the request returned no token without failing. Common causes, though not the only ones, are that the bot's app has no service principal in the file's tenant, or that its certificate, federated identity credential or managed identity is missing, expired or doesn't match.</summary>
     CredentialFailed,
 
-    /// <summary>Neither the file attachment nor the conversation has a tenant ID, so no token was requested.</summary>
-    NoTenant,
-
     /// <summary>The only SharePoint token the bot could get was issued for a client secret, which SharePoint doesn't support for file downloads, so it wasn't sent. Configure a certificate, a federated identity credential or a managed identity for the bot.</summary>
     ClientSecretToken,
 
-    /// <summary>The turn is from an agentic identity, which never sends the bot's SharePoint token, so only a pre-authorized download URL can be read.</summary>
-    AgenticIdentity,
+    /// <summary>The activity isn't one Teams sends: it isn't from Teams, the download URL isn't on SharePoint or OneDrive, there's no tenant ID, or an agentic recipient has no agentic app ID. The message says which.</summary>
+    UnexpectedActivity,
 }
 
 /// <summary>
@@ -165,6 +162,15 @@ public class FileSharePointTokenException : FileException
         Reason = reason;
     }
 
+    /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class with the specified reason and a message that says more than the reason's default.</summary>
+    /// <param name="reason">Why the download had no SharePoint token.</param>
+    /// <param name="message">The error message.</param>
+    /// <param name="innerException">The token request's failure, or <c>null</c>.</param>
+    internal FileSharePointTokenException(FileSharePointTokenReason reason, string message, Exception? innerException) : base(message, innerException!)
+    {
+        Reason = reason;
+    }
+
     /// <summary>Initializes a new instance of the <see cref="FileSharePointTokenException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
     public FileSharePointTokenException() : base("cannot download file: there's no SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent")
     {
@@ -183,16 +189,21 @@ public class FileSharePointTokenException : FileException
     {
     }
 
-    // Says why and what to fix. Never the URL, the tenant or a token: telemetry records this message on the download span.
+    /// <summary>The message for <see cref="FileSharePointTokenReason.NoCredential"/> when an obsolete overload, which sends no SharePoint token, was used.</summary>
+    internal const string ObsoleteOverloadMessage = "cannot download file: this overload sends no SharePoint token; use IncomingFile.DownloadAsync";
+
+    /// <summary>The message for <see cref="FileSharePointTokenReason.UnexpectedActivity"/> with a detail, such as <c>not from Teams</c>.</summary>
+    internal static string UnexpectedActivityMessage(string detail) => $"{DefaultMessage(FileSharePointTokenReason.UnexpectedActivity)}: {detail}";
+
+    // Says why. Never the URL, the tenant or a token: telemetry records this message on the download span.
     // CS8524 is suppressed as in FileException.DescribeActor, so a new reason fails the build here rather than falling into a default arm.
 #pragma warning disable CS8524
     private static string DefaultMessage(FileSharePointTokenReason reason) => reason switch
     {
-        FileSharePointTokenReason.NoCredential => "cannot download file: the bot has no credential for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a certificate, a federated identity credential or a managed identity for the bot.",
-        FileSharePointTokenReason.CredentialFailed => "cannot download file: the bot couldn't get a SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent. The error's `InnerException` has the reason. Common causes: the bot's app has no service principal in the file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't match.",
-        FileSharePointTokenReason.NoTenant => "cannot download file: neither the file attachment nor the conversation has a tenant ID, so the bot couldn't request a SharePoint token, and only pre-authorized download URLs are fetched without one. No request was sent.",
-        FileSharePointTokenReason.ClientSecretToken => "cannot download file: the SharePoint token came from a client secret, which SharePoint doesn't support for file downloads, and only pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. Configure a certificate, a federated identity credential or a managed identity for the bot.",
-        FileSharePointTokenReason.AgenticIdentity => "cannot download file: this turn is from an agentic identity, which never sends the bot's SharePoint token, and only pre-authorized download URLs are fetched without one, so no request was sent.",
+        FileSharePointTokenReason.NoCredential => "cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads",
+        FileSharePointTokenReason.CredentialFailed => "cannot download file: couldn't get a SharePoint token; see InnerException",
+        FileSharePointTokenReason.ClientSecretToken => "cannot download file: the SDK got a client-secret token, which SharePoint doesn't accept for downloads",
+        FileSharePointTokenReason.UnexpectedActivity => "cannot download file: unexpected activity",
     };
 #pragma warning restore CS8524
 }

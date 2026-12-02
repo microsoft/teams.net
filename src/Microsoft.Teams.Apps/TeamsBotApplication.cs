@@ -359,6 +359,16 @@ public class TeamsBotApplication : BotApplication
         => TokenProvider?.GetSharePointCredentialKindAsync() ?? Task.FromResult<string?>(Telemetry.AuthCredentialKinds.None);
 
     /// <summary>
+    /// Acquires an agentic app instance's own app-only SharePoint token, sent with a file's download URL on that agentic app instance's turn. Never the bot's token.
+    /// </summary>
+    /// <param name="scope">The SharePoint scope to request, e.g. <c>https://contoso.sharepoint.com/.default</c>.</param>
+    /// <param name="agenticAppId">The agentic app instance's agentic app ID.</param>
+    /// <param name="tenantId">Tenant to acquire against. <c>null</c> leaves the configured authority alone.</param>
+    /// <param name="cancellationToken">A token to cancel the acquisition.</param>
+    internal Task<string?> GetAgenticSharePointTokenAsync(string scope, string agenticAppId, string? tenantId, CancellationToken cancellationToken = default)
+        => TokenProvider?.GetAgenticAppTokenAsync(agenticAppId, scope, tenantId, cancellationToken) ?? Task.FromResult<string?>(null);
+
+    /// <summary>
     /// Acquires a Graph token for an Agentic User, via the federated identity exchange the token provider already performs.
     /// <para>Separate from <see cref="GetAppGraphTokenAsync"/> because the identity differs, not merely the scope: this reads as the agent, so it sees what was shared with the agent rather than everything the app may read.</para>
     /// </summary>

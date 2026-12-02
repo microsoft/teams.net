@@ -574,7 +574,7 @@ public class FileDownloaderGraphTests
     [Fact]
     public async Task PointsTheAgenticUserAtTheRemedyThatAppliesToIt()
     {
-        // An agent identity gets Graph scopes from its blueprint, so the error links the agent permission model.
+        // An agentic user gets Graph scopes from its blueprint, so the error links the Agent ID permission model.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         FileCredentialException agentic = await Assert.ThrowsAsync<FileCredentialException>(
@@ -681,6 +681,7 @@ public class FileDownloaderGraphTests
             () => OpenPublicAsync(DownloaderFor(handler), new Uri("https://contoso.sharepoint.com/personal/a/file.txt"), null, App(handler)));
 
         Assert.Equal(FileSharePointTokenReason.NoCredential, error.Reason);
+        Assert.Equal("cannot download file: this overload sends no SharePoint token; use IncomingFile.DownloadAsync", error.Message);
         Assert.Empty(handler.Calls);
     }
 }

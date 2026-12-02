@@ -116,6 +116,9 @@ internal static class Telemetry
         public const string FederatedIdentity = "federated_identity";
         public const string ManagedIdentity = "managed_identity";
         public const string None = "none";
+
+        /// <summary>An agentic app instance's own token, from the app's credentials through the agentic app token exchange.</summary>
+        public const string AgenticApp = "agentic_app";
     }
 
     /// <summary>

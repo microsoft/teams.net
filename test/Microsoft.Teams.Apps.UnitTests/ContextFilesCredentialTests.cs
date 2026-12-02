@@ -157,12 +157,11 @@ public class ContextFilesCredentialTests
     }
 
     [Theory]
-    [InlineData("agent-app", null)] // an agent instance with no user
     [InlineData(null, null)] // a blueprint alone
-    public async Task ReadsLikeABot_WhenTheAgenticIdentityIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
+    public async Task ReadsLikeABot_WhenTheRecipientIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
     {
-        // An agentic identity is only an agentic user with both an app ID and a user ID. Any other has no Graph token of its own, so it gets no Graph credential and its turn reads files the way a bot's does: from the downloadUrl.
-        // It isn't sent the bot's SharePoint token either, so a download URL that isn't pre-authorized stops before any request.
+        // Only an agentic user, with both an agentic app ID and an agentic user ID, reads through Graph. Any other agentic recipient gets no Graph credential, so its turn reads files the way a bot's does: from the downloadUrl.
+        // Without an agentic app ID it isn't sent any SharePoint token either, so a download URL that isn't pre-authorized stops before any request.
         RecordingTokenProvider provider = new();
         RecordingHandler handler = new();
         using HttpClient httpClient = new(handler);
@@ -184,7 +183,52 @@ public class ContextFilesCredentialTests
 
         Assert.Null(file.Credential);
         Assert.Null(file.SharePointCredential);
-        Assert.Equal(FileSharePointTokenReason.AgenticIdentity, error.Reason);
+        Assert.Equal(FileSharePointTokenReason.UnexpectedActivity, error.Reason);
+        Assert.Equal("cannot download file: unexpected activity: agentic recipient has no agentic app ID", error.Message);
+        Assert.Empty(handler.Requests);
+        Assert.Empty(provider.Scopes);
+    }
+
+    [Fact]
+    public async Task SendsTheAgenticAppInstancesOwnSharePointToken_OnAnAgenticAppInstancesTurn()
+    {
+        RecordingTokenProvider provider = new();
+        ChannelAccount recipient = new() { Id = "bot-1", AgenticAppId = "agent-app", AgenticAppBlueprintId = "blueprint-id" };
+        Context<MessageActivity> context = new(BuildApp(tokenProvider: provider), ActivityWith(agenticRecipient: true, recipient));
+
+        IncomingFile file = Assert.Single(await context.Files.ListAsync());
+        SharePointCredential credential = file.SharePointCredential!;
+
+        Assert.Null(file.Credential);
+        Assert.Equal("agentic_app", await credential.GetKindAsync());
+        Assert.Equal("app-token", await credential.GetTokenAsync("https://contoso.sharepoint.com/.default", "file-tenant"));
+        Assert.Equal("https://contoso.sharepoint.com/.default", Assert.Single(provider.Scopes));
+        Assert.Equal("file-tenant", Assert.Single(provider.Tenants));
+
+        // The app's own options, which the agentic app token exchange starts from, never its SharePoint options.
+        Assert.Equal("AzureAd", Assert.Single(provider.OptionsNames));
+    }
+
+    [Fact]
+    public async Task SendsNoSharePointToken_AndSaysWhy_OnAnAgenticAppInstancesTurnWithNoAgenticAppId()
+    {
+        // Only the role marks the agentic app instance, so there's no app ID to get its token with. It must not fall back to the bot's token,
+        // and must not be reported as a bot with no credential.
+        RecordingTokenProvider provider = new();
+        RecordingHandler handler = new();
+        using HttpClient httpClient = new(handler);
+        ChannelAccount recipient = new() { Id = "bot-1" };
+        recipient.Properties["role"] = "agenticAppInstance";
+        Context<MessageActivity> context = new(
+            BuildApp(tokenProvider: provider, fileDownloader: new FileDownloader(httpClient)),
+            ActivityWith(agenticRecipient: true, recipient));
+
+        IncomingFile file = Assert.Single(await context.Files.ListAsync());
+        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => file.DownloadAsync());
+
+        Assert.Null(file.SharePointCredential);
+        Assert.Equal(FileSharePointTokenReason.UnexpectedActivity, error.Reason);
+        Assert.Equal("cannot download file: unexpected activity: agentic recipient has no agentic app ID", error.Message);
         Assert.Empty(handler.Requests);
         Assert.Empty(provider.Scopes);
     }
@@ -192,7 +236,7 @@ public class ContextFilesCredentialTests
     [Theory]
     [InlineData("agent-app", null)]
     [InlineData(null, null)]
-    public async Task DoesNotListAFileWithOnlyAContentUrl_WhenTheAgenticIdentityIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
+    public async Task DoesNotListAFileWithOnlyAContentUrl_WhenTheRecipientIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
     {
         ChannelAccount recipient = new()
         {
@@ -350,9 +394,9 @@ public class ContextFilesCredentialTests
     }
 
     [Fact]
-    public async Task GivesFilesNoSharePointCredential_OnAnAgenticTurn()
+    public async Task GivesFilesNoSharePointCredential_OnAnAgenticUsersTurn()
     {
-        // No agentic turn is sent the bot's own token. An agentic user's files are read through Graph as the agentic user.
+        // An agentic user's turn isn't sent the bot's token: its files are read through Graph with the agentic user's token.
         Context<MessageActivity> context = new(BuildApp(), ActivityWith(agenticRecipient: true));
 
         IncomingFile file = Assert.Single(await context.Files.ListAsync());

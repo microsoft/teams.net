@@ -16,7 +16,7 @@ namespace Microsoft.Teams.Core.UnitTests.Hosting;
 
 public partial class BotTokenProviderSharePointTests
 {
-    // ── Agentic users: the bot's own credential, as before ──
+    // ── Agentic users: the app's credentials, as before ──
 
     private const string AgenticUserId = "31e29ddb-e4ce-427e-8bda-1a37eb12d43f";
     private const string TokenExchangeScope = "api://AzureADTokenExchange/.default";
@@ -34,7 +34,7 @@ public partial class BotTokenProviderSharePointTests
     }
 
     /// <summary>
-    /// Checks the three requests behind an agentic user's token, all in the bot's own tenant: the bot gets a token for the agentic app with the
+    /// Checks the three requests behind an agentic user's token, all in the app's own tenant: the app's credentials get a token for the agentic app with the
     /// given credential, the agentic app gets its own token with that one, and the user's token is exchanged for both.
     /// </summary>
     private static void AssertAgenticUserRequests(
@@ -67,7 +67,7 @@ public partial class BotTokenProviderSharePointTests
     }
 
     /// <summary>
-    /// An agentic user's token comes from the bot's first credential, as it did before: the client secret when a certificate is set next to it,
+    /// An agentic user's token comes from the app's first credential, as it did before: the client secret when a certificate is set next to it,
     /// and the certificate when it's the only one. Nothing is asked of the SharePoint options.
     /// </summary>
     [Theory]
@@ -119,6 +119,52 @@ public partial class BotTokenProviderSharePointTests
         AssertAgenticUserRequests(settings, bot.Entra.TokenRequests, agentic, botCredential, AgenticBotScope);
     }
 
+    /// <summary>
+    /// An agentic app instance's own app-only token: the bot gets a token for the agentic app with its first credential, then the agentic app
+    /// gets the SharePoint token with that one, in the file's tenant. Nothing is asked of the SharePoint options.
+    /// </summary>
+    [Theory]
+    [InlineData("secret,certificate", "a client secret")]
+    [InlineData("certificate", "the certificate from AzureAd:ClientCredentials:0")]
+    public async Task OnTheWire_GetAgenticAppTokenAsync_GetsTheAgenticAppsOwnToken(string configured, string botCredential)
+    {
+        using BotSettings settings = BotSettings.With(configured);
+        await using WireBot bot = new(settings);
+        await bot.StartAsync();
+        BotTokenProvider provider = bot.Container.GetRequiredKeyedService<BotTokenProvider>(settings.Section);
+        string agenticAppId = Guid.NewGuid().ToString();
+
+        string? token = await provider.GetAgenticAppTokenAsync(agenticAppId, SharePointScope, FileTenant);
+
+        Assert.Equal(2, Issued(token!));
+        Assert.Equal(2, bot.Entra.TokenRequests.Count);
+        Assert.All(bot.Entra.TokenRequests, r => Assert.Equal(FileTenant, r.Tenant));
+
+        TokenRequest blueprint = bot.Entra.TokenRequests[0];
+        Assert.Equal(ClientId, blueprint.Form["client_id"]);
+        Assert.Equal(TokenExchangeScope, blueprint.Form["scope"]);
+        Assert.Equal(agenticAppId, blueprint.Form["fmi_path"]);
+        AssertSentWith(settings, blueprint, botCredential);
+
+        TokenRequest agenticApp = bot.Entra.TokenRequests[1];
+        Assert.Equal("client_credentials", agenticApp.Form["grant_type"]);
+        Assert.Equal(agenticAppId, agenticApp.Form["client_id"]);
+        Assert.Equal(SharePointScope, agenticApp.Form["scope"]);
+        Assert.False(agenticApp.UsedSecret);
+        Assert.Equal(1, Issued(agenticApp.Form["client_assertion"]));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task GetAgenticAppTokenAsync_ReturnsNull_WithoutAcquiring_WhenThereIsNoAgenticAppId(string? agenticAppId)
+    {
+        Acquirer acquirer = new(SecretIssuedToken);
+
+        Assert.Null(await new BotTokenProvider(acquirer.Header.Object).GetAgenticAppTokenAsync(agenticAppId!, SharePointScope, FileTenant));
+        Assert.Empty(acquirer.Requests);
+    }
+
     [Fact]
     public async Task GetAppTokenAsync_NeverCallsTheAgenticMethods()
     {
@@ -134,7 +180,7 @@ public partial class BotTokenProviderSharePointTests
             Times.Never);
         Assert.Equal(["AzureAd", "AzureAd"], acquirer.Requests.Select(r => r.AuthenticationOptionsName));
 
-        // The agentic methods name the agentic identity in the request's extra parameters, and none of these requests has any.
+        // The agentic methods name the agentic app instance or agentic user in the request's extra parameters, and none of these requests has any.
         AuthorizationHeaderProviderOptions agentic = BotTokenProvider.CreateOptions("AzureAd", null, out _);
         agentic.WithAgentUserIdentity(AgenticUser().AgenticAppId!, Guid.Parse(AgenticUserId));
         Assert.NotEmpty(agentic.AcquireTokenOptions.ExtraParameters!);

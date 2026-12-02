@@ -221,6 +221,7 @@ public class FilesIntegrationTests : IClassFixture<IntegrationTestFixture>
                 ConversationType.Personal, notPreAuthorized, contentType: null, priorFetchSucceeded: false, CancellationToken.None));
 
         Assert.Equal(FileSharePointTokenReason.NoCredential, ex.Reason);
+        Assert.Equal("cannot download file: this overload sends no SharePoint token; use IncomingFile.DownloadAsync", ex.Message);
         _output.WriteLine($"Stopped before the request: {ex.Reason}");
     }
 

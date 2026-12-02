@@ -66,10 +66,10 @@ public class FilesCredentialTests
     }
 
     [Theory]
-    [InlineData("agentic-app-1", null)] // an agent instance with no user
+    [InlineData("agentic-app-1", null)] // an agentic app instance with no user
     [InlineData(null, null)] // a blueprint alone
     [InlineData("", "")] // empty IDs
-    public void GivesNoCredential_ToAnAgenticIdentityThatIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
+    public void GivesNoCredential_ToARecipientThatIsNotAnAgenticUser(string? agenticAppId, string? agenticUserId)
     {
         // It has no Graph token of its own.
         bool agenticTokenRequested = false;
@@ -199,7 +199,7 @@ public class FilesCredentialTests
 
     [Theory]
     [InlineData(null, null)] // neither
-    [InlineData(null, "agenticAppInstance")] // an agent instance acting as itself
+    [InlineData(null, "agenticAppInstance")] // an agentic app instance acting as itself
     [InlineData("", null)] // an empty agentic user ID
     [InlineData("", "user")]
     public void IsNotAnAgenticUserTurn_WithoutAnAgenticUserIdOrRole(string? agenticUserId, string? role)
@@ -259,14 +259,108 @@ public class FilesCredentialTests
 
     private static Task<string?> Kind(string? kind) => Task.FromResult(kind);
 
-    [Fact]
-    public void SharePoint_BuildsNone_ForAnAgenticIdentity()
+    private static readonly ChannelAccount Bot = new() { Id = "bot-1" };
+
+    /// <summary><see cref="FilesCredential.SelectSharePoint"/>, failing the test if the agentic app instance's token is asked for unless <paramref name="agentic"/> is given.</summary>
+    private static SharePointCredential? SharePoint(
+        string? channelId,
+        ChannelAccount? recipient,
+        string? tenantId,
+        Func<string, string?, CancellationToken, Task<string?>> bot,
+        Func<Task<string?>> kind,
+        Func<string, string, string?, CancellationToken, Task<string?>>? agentic = null)
+        => FilesCredential.SelectSharePoint(channelId, recipient, tenantId, bot, kind, agentic ?? ((_, _, _, _) => throw new InvalidOperationException("the agentic app instance's token was asked for")));
+
+    private static ChannelAccount AgenticAppInstance(string? agenticAppId, string? role = null)
     {
-        // No agentic turn is sent the bot's own token. An agentic user's files are read through Graph as the agentic user.
+        ChannelAccount recipient = new() { Id = "bot-1", AgenticAppId = agenticAppId, AgenticAppBlueprintId = "blueprint-1" };
+
+        if (role is not null)
+        {
+            recipient.Properties["role"] = role;
+        }
+
+        return recipient;
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("agenticAppInstance")]
+    public async Task SharePoint_SendsTheAgenticAppInstancesOwnToken_NeverTheBots(string? role)
+    {
+        List<(string Scope, string AgenticAppId, string? TenantId)> calls = [];
         bool appTokenRequested = false;
         bool kindRequested = false;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", Agentic, agenticUserTurn: true, "tenant-1", (_, _, _) =>
+        SharePointCredential? credential = SharePoint("msteams", AgenticAppInstance("agentic-app-1", role), "tenant-42", (_, _, _) =>
+        {
+            appTokenRequested = true;
+            return Token("bot-token");
+        }, () =>
+        {
+            kindRequested = true;
+            return Kind("certificate");
+        }, (scope, agenticAppId, tenantId, _) =>
+        {
+            calls.Add((scope, agenticAppId, tenantId));
+            return Token("agent-instance-token");
+        });
+
+        Assert.NotNull(credential);
+        Assert.Equal("tenant-42", credential.ConversationTenantId);
+        Assert.Empty(calls);
+        Assert.Equal("agent-instance-token", await credential.GetTokenAsync(SharePointScope, "file-tenant"));
+        Assert.Equal((SharePointScope, "agentic-app-1", "file-tenant"), Assert.Single(calls));
+        Assert.Equal("agentic_app", await credential.GetKindAsync());
+        Assert.False(appTokenRequested);
+        Assert.False(kindRequested);
+    }
+
+    public static TheoryData<ChannelAccount> AgenticRecipientsWithNoSharePointToken => new()
+    {
+        AgenticAppInstance(null, "agenticAppInstance"), // the role alone marks an agentic app instance, but there's no app ID to get its token with
+        AgenticAppInstance("", "AGENTICAPPINSTANCE"),
+        AgenticAppInstance(null), // a blueprint alone
+    };
+
+    [Theory]
+    [MemberData(nameof(AgenticRecipientsWithNoSharePointToken))]
+    public void SharePoint_BuildsNone_ForAnAgenticRecipientWithNoAgenticAppId(ChannelAccount recipient)
+    {
+        bool appTokenRequested = false;
+
+        SharePointCredential? credential = SharePoint("msteams", recipient, "tenant-1", (_, _, _) =>
+        {
+            appTokenRequested = true;
+            return Token("bot-token");
+        }, () => Kind("certificate"));
+
+        Assert.Null(credential);
+        Assert.False(appTokenRequested);
+    }
+
+    [Fact]
+    public void SharePoint_BuildsNone_ForAnAgenticAppInstanceOffTeams()
+        => Assert.Null(SharePoint("webchat", AgenticAppInstance("agentic-app-1", "agenticAppInstance"), "tenant-1", (_, _, _) => Token("bot-token"), () => Kind("certificate"), (_, _, _, _) => Token("agent-instance-token")));
+
+    [Theory]
+    [InlineData("agentic-app-1", null, true)]
+    [InlineData(null, "agenticAppInstance", true)]
+    [InlineData(null, "AgenticAppInstance", true)]
+    [InlineData("agentic-app-1", "agenticUser", false)] // an agentic user's turn
+    [InlineData(null, null, false)]
+    [InlineData("", "user", false)]
+    public void IsAnAgenticAppInstanceTurn_WhenTheAppIdOrTheRoleSaysSo_AndItIsNotAnAgenticUsersTurn(string? agenticAppId, string? role, bool expected)
+        => Assert.Equal(expected, FilesCredential.IsAgenticAppInstanceTurn(AgenticAppInstance(agenticAppId, role)));
+
+    [Fact]
+    public void SharePoint_BuildsNone_ForAnAgenticUsersTurn()
+    {
+        // An agentic user's turn isn't sent the bot's token: its files are read through Graph with the agentic user's token.
+        bool appTokenRequested = false;
+        bool kindRequested = false;
+
+        SharePointCredential? credential = SharePoint("msteams", Recipient(agenticUserId: "agentic-user-1"), "tenant-1", (_, _, _) =>
         {
             appTokenRequested = true;
             return Token("sp-token");
@@ -288,7 +382,7 @@ public class FilesCredentialTests
         bool appTokenRequested = false;
         bool kindRequested = false;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: true, "tenant-1", (_, _, _) =>
+        SharePointCredential? credential = SharePoint("msteams", new ChannelAccount { Id = "bot-1", Properties = { ["role"] = "agenticUser" } }, "tenant-1", (_, _, _) =>
         {
             appTokenRequested = true;
             return Token("sp-token");
@@ -313,7 +407,7 @@ public class FilesCredentialTests
     {
         bool appTokenRequested = false;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint(channelId, null, agenticUserTurn: false, "tenant-1", (_, _, _) =>
+        SharePointCredential? credential = SharePoint(channelId, Bot, "tenant-1", (_, _, _) =>
         {
             appTokenRequested = true;
             return Token("sp-token");
@@ -326,7 +420,7 @@ public class FilesCredentialTests
     [Fact]
     public void SharePoint_BuildsOne_OnATeamsSubChannel()
     {
-        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams:COPILOT", null, agenticUserTurn: false, "tenant-1", (_, _, _) => Token("sp-token"), () => Kind("certificate"));
+        SharePointCredential? credential = SharePoint("msteams:COPILOT", Bot, "tenant-1", (_, _, _) => Token("sp-token"), () => Kind("certificate"));
 
         Assert.NotNull(credential);
     }
@@ -337,7 +431,7 @@ public class FilesCredentialTests
         List<(string Scope, string? TenantId)> calls = [];
         int kindCalls = 0;
 
-        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: false, "tenant-42", (scope, tenantId, _) =>
+        SharePointCredential? credential = SharePoint("msteams", Bot, "tenant-42", (scope, tenantId, _) =>
         {
             calls.Add((scope, tenantId));
             return Token("sp-token");
@@ -362,7 +456,7 @@ public class FilesCredentialTests
     [Fact]
     public async Task SharePoint_ReportsNoToken_WhenTheAppHasNoCredentials()
     {
-        SharePointCredential? credential = FilesCredential.SelectSharePoint("msteams", null, agenticUserTurn: false, null, (_, _, _) => Token(null), () => Kind("none"));
+        SharePointCredential? credential = SharePoint("msteams", Bot, null, (_, _, _) => Token(null), () => Kind("none"));
 
         Assert.NotNull(credential);
         Assert.Null(await credential.GetTokenAsync(SharePointScope, "tenant-1"));

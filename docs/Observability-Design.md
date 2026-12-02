@@ -26,8 +26,8 @@ The HTTP-server span from ASP.NET Core is the parent of `turn`. Outbound HTTP-cl
 | `handler` | `Router.DispatchAsync` / `DispatchWithReturnAsync` | Covers matched route execution; `handler.type` is the route name |
 | `state` | `TurnStateLoader` | Covers load/save/delete (disambiguated by `operation` tag) |
 | `auth.outbound` | `BotAuthenticationHandler` | Covers token acquisition |
-| `files.download` | `FileDownloader` | One file download from a personal file's download URL on a bot turn: getting the bot's SharePoint token and the request, up to the response headers |
-| `auth.outbound` | `FileDownloader` | Getting the bot's SharePoint token, inside `files.download`. Only when a token is requested: not when the bot has no SharePoint credential, there's no tenant, or the turn is an Agentic User's |
+| `files.download` | `FileDownloader` | One file download from a personal file's download URL on a bot or agentic app instance turn: getting the bot's or the agentic app instance's SharePoint token and the request, up to the response headers |
+| `auth.outbound` | `FileDownloader` | Getting the SharePoint token inside `files.download`: the bot's, or on an agentic app instance's turn the agentic app instance's own. Only when a token is requested: not when the bot has no SharePoint credential, the turn isn't from Teams, there's no tenant ID, or an agentic recipient has no agentic app ID |
 | `oauth` | `OAuthFlow` | Covers sign-in, sign-out, token exchange, verify-state, signin-failure, and connection status (disambiguated by `oauth.operation` tag) |
 | `team_client` | `TeamClient` | Covers Teams API calls (`/v3/teams/...`) |
 | `meeting_client` | `MeetingClient` | Covers Meetings API calls (`/v1/meetings/...`) |
@@ -49,14 +49,14 @@ Tags are custom properties attached to spans and metrics (for example, `customDi
 | `auth.flow` | `auth.outbound` spans | `app_only`, `managed_identity`, or `agentic`. Always `app_only` for a file download |
 | `auth.scope` | `auth.outbound` spans | The scope requested. For a file download it's the SharePoint host's, for example `https://contoso.sharepoint.com/.default` |
 | `auth.credential.use` | `teams.auth.credentials`; the download's `auth.outbound` span | Which credential: `main` for the bot's own tokens, `sharepoint` for file downloads |
-| `auth.credential.kind` | `teams.auth.credentials`; `files.download` and its `auth.outbound` span; `teams.files.download.requests` | `client_secret`, `certificate`, `federated_identity`, `managed_identity`, or `none` |
+| `auth.credential.kind` | `teams.auth.credentials`; `files.download` and its `auth.outbound` span; `teams.files.download.requests` | `client_secret`, `certificate`, `federated_identity`, `managed_identity`, `agentic_app` (an agentic app instance's own token, on `files.download` only), or `none` |
 | `auth.certificate.source` | `teams.auth.credentials`, for a certificate | Where the certificate comes from: `pem`, `pfx`, `base64`, `store`, `key_vault`, or `other` |
 | `auth.tenant.source` | The download's `auth.outbound` span | Where the tenant came from: `attachment`, or `conversation` when the attachment has none |
 | `auth.token.result` | The download's `auth.outbound` span | `acquired`, `none` when the request returned no token, or `failed` |
 | `auth.error.code` | The download's `auth.outbound` span, when the request failed | Entra's error code, for example `AADSTS700016` |
 | `auth.token.cached_secret_dropped` | The download's `auth.outbound` span | `true` when the cache held a token issued for a client secret, so it was dropped and a new one requested |
 | `files.download.token` | `files.download` span on a bot turn; `teams.files.download.requests` | `sent` or `not_sent` |
-| `files.download.no_token_reason` | Same, when no token was sent | `no_credential`, `credential_failed`, `client_secret_token`, or `no_tenant` |
+| `files.download.no_token_reason` | Same, when no token was sent | `no_credential`, `credential_failed`, `client_secret_token`, or `unexpected_activity` (not from Teams, a download URL that isn't on SharePoint or OneDrive, no tenant ID, or an agentic recipient with no agentic app ID). The same reasons as `FileSharePointTokenReason` |
 | `files.download.url.pre_authorized` | Same | Whether the download URL is pre-authorized |
 | `files.download.stopped` | Same | `true` when there was no token and the URL isn't pre-authorized, so no request was sent and the download threw `FileSharePointTokenException`. Otherwise `false` |
 | `http.response.status_code` | Same, when a response arrived | The download's HTTP status |
@@ -81,8 +81,8 @@ HTTP server span (auto, ASP.NET Core)
    │  │     ├─ auth.outbound (Core)
    │  │     │  └─ HTTP client span (auto, token acquisition endpoint; when network token fetch occurs)
    │  │     └─ HTTP client span (auto, Bot Service API)
-   │  └─ files.download [0..n] (Apps, a personal file's download on a bot turn)
-   │     ├─ auth.outbound (Apps, the bot's SharePoint token; only when one is requested)
+   │  └─ files.download [0..n] (Apps, a personal file's download on a bot or agentic app instance turn)
+   │     ├─ auth.outbound (Apps, the bot's or the agentic app instance's SharePoint token; only when one is requested)
    │     │  └─ HTTP client span (auto, token acquisition endpoint; when network token fetch occurs)
    │     └─ HTTP client span (auto, the file's download URL; not when the download was stopped)
    ├─ team_client [0..n] (Apps, Teams API client)

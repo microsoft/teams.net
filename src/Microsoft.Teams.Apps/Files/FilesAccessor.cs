@@ -39,7 +39,7 @@ public sealed class FilesAccessor
     /// <param name="downloader">Opens byte streams for the files this accessor hands out.</param>
     /// <param name="credential">Identity used to read files through Graph, resolved at fetch time. On an agentic user's turn files are always read this way.</param>
     /// <param name="botApiCredential">Bot API credential for reading inline images, resolved at fetch time.</param>
-    /// <param name="sharePointCredential">SharePoint credential for a personal file's download URL on a bot turn, resolved at fetch time. Absent on an agentic turn.</param>
+    /// <param name="sharePointCredential">SharePoint credential for a personal file's download URL, resolved at fetch time: the bot's on a bot turn, or the agentic app instance's own on an agentic app instance's turn. Absent on an agentic user's turn, or when the recipient has an agentic ID but no agentic app ID.</param>
     internal FilesAccessor(TeamsActivity activity, ILogger logger, FileDownloader downloader, GraphCredential? credential = null, BotApiCredential? botApiCredential = null, SharePointCredential? sharePointCredential = null)
     {
         _activity = activity;

@@ -178,9 +178,9 @@ public class FilesAccessorAgenticTests
     }
 
     [Fact]
-    public async Task ReadsAPersonalFileFromItsDownloadUrl_NotThroughGraph_OnAnAgenticTurnThatIsNotAnAgenticUsers()
+    public async Task ReadsAPersonalFileFromItsDownloadUrl_NotThroughGraph_OnAnAgenticAppInstancesTurn()
     {
-        // Only an agentic user reads through Graph. Any other agentic identity gets no Graph credential, so its turn reads the `downloadUrl`, as a bot's turn does.
+        // Only an agentic user reads through Graph. An agentic app instance gets no Graph credential, so its turn reads the `downloadUrl`, as a bot's turn does.
         RecordingHandler handler = new();
         FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())]), Log, new FileDownloader(new HttpClient(handler)), credential: null);
 
@@ -191,17 +191,17 @@ public class FilesAccessorAgenticTests
     }
 
     [Fact]
-    public async Task StopsWithAFileException_AndNoRequest_WhenTheTurnIsntFromTeams()
+    public async Task StopsAsAnUnexpectedActivity_AndSendsNoRequest_WhenTheTurnIsntFromTeams()
     {
         RecordingHandler handler = new();
         FileDownloadInfo content = new() { DownloadUrl = new Uri("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1"), FileType = "pdf" };
         FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: content)], channelId: "webchat"), Log, new FileDownloader(new HttpClient(handler)));
 
         IncomingFile file = Assert.Single(await accessor.ListAsync());
-        FileException error = await Assert.ThrowsAsync<FileException>(() => file.DownloadAsync());
+        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => file.DownloadAsync());
 
-        Assert.Equal(typeof(FileException), error.GetType());
-        Assert.Contains("the turn isn't from Teams", error.Message, StringComparison.Ordinal);
+        Assert.Equal(FileSharePointTokenReason.UnexpectedActivity, error.Reason);
+        Assert.Equal("cannot download file: unexpected activity: not from Teams", error.Message);
         Assert.Empty(handler.Calls);
     }
 

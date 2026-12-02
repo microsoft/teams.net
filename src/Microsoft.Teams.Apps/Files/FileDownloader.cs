@@ -143,7 +143,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>The diagnostic ID on the public <c>OpenFileStreamAsync</c> overloads, named like the repo's Experimental IDs, so callers can suppress just this warning.</summary>
     private const string ObsoleteOpenFileStreamDiagnosticId = "ObsoleteTeamsOpenFileStream";
 
-    /// <summary>The public overloads send no SharePoint token, so they report a missing credential rather than an agentic turn.</summary>
+    /// <summary>The public overloads send no SharePoint token. Checked by reference, so they get their own <see cref="FileSharePointTokenReason.NoCredential"/> message.</summary>
     private static readonly SharePointCredential NoSharePointCredential = new(
         (_, _, _) => Task.FromResult<string?>(null),
         conversationTenantId: null,
@@ -260,7 +260,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for a file from <c>context.Files</c>.
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
-    /// On an agentic user's turn, a file is read as that user through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the bot's app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// On an agentic user's turn, a file is read as that user through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
     /// <param name="downloadUrl">Short-lived download URL (personal scope). Not used on an agentic user's turn.</param>
@@ -270,7 +270,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="credential">The agentic user's Graph credential on an agentic user's turn, otherwise <c>null</c>.</param>
     /// <param name="attachmentStyle">How the file was attached; see <see cref="AttachmentStyle"/>. Defaults to <c>file</c>.</param>
     /// <param name="botApiCredential">Credential used for inline images. Absent means inline images cannot be downloaded.</param>
-    /// <param name="sharePointCredential">Credential for a personal file's download URL on a bot turn. Every agentic turn has none, so the bot's token is never sent on an agent's behalf: only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request.</param>
+    /// <param name="sharePointCredential">Credential for a personal file's download URL: the bot's on a bot turn, or the agentic app instance's own on an agentic app instance's turn. An agentic user's turn, or a recipient with an agentic ID but no agentic app ID, has none, and the bot's token is never sent in place of an agentic app instance's: only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request.</param>
     /// <param name="tenantId">The tenant to acquire the SharePoint token for the download URL in, from the attachment. When absent, the credential's conversation tenant is used.</param>
     /// <param name="teamsTurn">Whether the turn is from Teams. When <c>false</c>, says why there's no SharePoint credential.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
@@ -314,7 +314,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     /// <summary>
     /// Read a file on an agentic user's turn, through Graph via its <c>contentUrl</c>, as the agentic user.
-    /// <para>The bot's SharePoint token is never requested or sent here.</para>
+    /// <para>No SharePoint token is requested or sent here.</para>
     /// <para>A file with no <c>contentUrl</c> throws <see cref="InvalidOperationException"/>.</para>
     /// </summary>
     private async Task<OpenedFileStream> OpenAgenticFileStreamAsync(
@@ -365,7 +365,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     /// <summary>
     /// Fetch a personal file's download URL, with the bot's app-only SharePoint token when one can be acquired, and record on <paramref name="span"/> whether a token was sent and the response's status.
-    /// <para>Without a token, only a pre-authorized URL is sent. Any other URL throws <see cref="FileSharePointTokenException"/> without a request, because SharePoint would reject it, or <see cref="FileException"/> when the URL isn't on SharePoint or OneDrive. A response whose status isn't a success throws <see cref="FileUrlExpiredException"/>, <see cref="FileAccessException"/> or <see cref="FileDownloadException"/>.</para>
+    /// <para>Without a token, only a pre-authorized URL is sent. Any other URL throws <see cref="FileSharePointTokenException"/> without a request, because SharePoint would reject it. A response whose status isn't a success throws <see cref="FileUrlExpiredException"/>, <see cref="FileAccessException"/> or <see cref="FileDownloadException"/>.</para>
     /// </summary>
     private async Task<OpenedFileStream> FetchPersonalFileAsync(
         Uri downloadUrl,
@@ -380,15 +380,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A caller that already gave up isn't sent a token request either.
         cancellationToken.ThrowIfCancellationRequested();
 
-        (string? token, FileSharePointTokenReason? noTokenReason, bool notSharePoint, string? credentialKind, Exception? tokenFailure) =
-            await TryResolveSharePointTokenAsync(downloadUrl, tenantId, sharePointCredential, cancellationToken).ConfigureAwait(false);
-
-        // Off Teams there's never a SharePoint credential. That isn't a problem with the bot's credential, so it has no FileSharePointTokenReason and stops the download with a FileException instead.
-        bool notTeams = sharePointCredential is null && !teamsTurn;
-        if (notTeams)
-        {
-            noTokenReason = null;
-        }
+        (string? token, FileSharePointTokenReason? noTokenReason, string? noTokenMessage, string? credentialKind, Exception? tokenFailure) =
+            await TryResolveSharePointTokenAsync(downloadUrl, tenantId, sharePointCredential, teamsTurn, cancellationToken).ConfigureAwait(false);
 
         bool preAuthorized = IsPreAuthorizedUrl(downloadUrl);
         bool stopped = token is null && !preAuthorized;
@@ -404,14 +397,6 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         if (noTokenReason is { } reason)
         {
             tags.Add(AppsTelemetry.Tags.FilesDownloadNoTokenReason, NoTokenReasonTag(reason));
-        }
-        else if (notSharePoint)
-        {
-            tags.Add(AppsTelemetry.Tags.FilesDownloadNoTokenReason, AppsTelemetry.FilesDownloadNoTokenReasons.NotSharePoint);
-        }
-        else if (notTeams)
-        {
-            tags.Add(AppsTelemetry.Tags.FilesDownloadNoTokenReason, AppsTelemetry.FilesDownloadNoTokenReasons.NotTeams);
         }
 
         if (credentialKind is not null)
@@ -431,17 +416,12 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             // Only a pre-authorized URL works without a token. SharePoint would reject any other with a 401 that doesn't say why, so the request isn't sent and the error says why instead.
             AppsTelemetry.FilesDownloadRequests.Add(1, tags);
-            if (notSharePoint)
-            {
-                throw new FileException(NotSharePointMessage);
-            }
-
-            if (notTeams)
-            {
-                throw new FileException(NotTeamsMessage);
-            }
-
             FileSharePointTokenReason stopReason = noTokenReason ?? FileSharePointTokenReason.CredentialFailed;
+            if (noTokenMessage is not null)
+            {
+                throw new FileSharePointTokenException(stopReason, noTokenMessage, tokenFailure);
+            }
+
             throw tokenFailure is null
                 ? new FileSharePointTokenException(stopReason)
                 : new FileSharePointTokenException(stopReason, tokenFailure);
@@ -452,7 +432,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             _logger.LogDebug("files: no SharePoint token, so the pre-authorized download URL is sent without one");
         }
 
-        // Send only the bot's SharePoint token, or nothing.
+        // Send only the credential's SharePoint token, the bot's or the agentic app instance's, or nothing.
         // Authentication belongs to the branch, never to the downloader: each path sets the header on its own request, so a shared client stays credential-free.
         // This is also why file auth is not a DelegatingHandler, which is the usual shape. A handler authenticates every request on its client, and each path here sends a different token, or none.
         using HttpRequestMessage request = new(HttpMethod.Get, downloadUrl);
@@ -806,16 +786,24 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <para>The token is scoped to the URL's origin and acquired in the attachment's tenant, or the conversation's when the attachment has none.
     /// When no token can be acquired, for example because the bot has no service principal in that tenant, this returns why, and the failure when there was one, so the caller can decide whether to send the request.</para>
     /// </summary>
-    /// <returns>The token, or why there's none and what failed, and the kind of credential behind it when known. <c>NotSharePoint</c> means the token wasn't for SharePoint, which isn't a problem with the bot's credential, so it has no <see cref="FileSharePointTokenReason"/> and stops the download with a <see cref="FileException"/> instead.</returns>
-    private async Task<(string? Token, FileSharePointTokenReason? NoTokenReason, bool NotSharePoint, string? CredentialKind, Exception? Failure)> TryResolveSharePointTokenAsync(
+    /// <returns>The token, or why there's none, a message that says more than the reason's default when there is one, and what failed, and the kind of credential behind it when known.</returns>
+    private async Task<(string? Token, FileSharePointTokenReason? NoTokenReason, string? NoTokenMessage, string? CredentialKind, Exception? Failure)> TryResolveSharePointTokenAsync(
         Uri url,
         string? tenantId,
         SharePointCredential? credential,
+        bool teamsTurn,
         CancellationToken cancellationToken)
     {
         if (credential is null)
         {
-            return (null, FileSharePointTokenReason.AgenticIdentity, false, Telemetry.AuthCredentialKinds.None, null);
+            // Teams never sends these: off Teams the sender controls the attachment, and on Teams only an agentic recipient with no agentic app ID gets no credential.
+            string detail = teamsTurn ? "agentic recipient has no agentic app ID" : "not from Teams";
+            return (null, FileSharePointTokenReason.UnexpectedActivity, FileSharePointTokenException.UnexpectedActivityMessage(detail), Telemetry.AuthCredentialKinds.None, null);
+        }
+
+        if (ReferenceEquals(credential, NoSharePointCredential))
+        {
+            return (null, FileSharePointTokenReason.NoCredential, FileSharePointTokenException.ObsoleteOverloadMessage, Telemetry.AuthCredentialKinds.None, null);
         }
 
         // The kind waits for the startup credential check, which can be loading a certificate.
@@ -824,7 +812,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // The token provider has already warned that there's no credential for file downloads.
         if (kind == Telemetry.AuthCredentialKinds.None)
         {
-            return (null, FileSharePointTokenReason.NoCredential, false, kind, null);
+            return (null, FileSharePointTokenReason.NoCredential, null, kind, null);
         }
 
         string? resolvedTenantId = string.IsNullOrEmpty(tenantId) ? credential.ConversationTenantId : tenantId;
@@ -832,7 +820,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         if (string.IsNullOrEmpty(resolvedTenantId))
         {
             _logger.LogDebug("files: no tenantId on the file attachment or the conversation, so no SharePoint token was requested");
-            return (null, FileSharePointTokenReason.NoTenant, false, kind, null);
+            return (null, FileSharePointTokenReason.UnexpectedActivity, FileSharePointTokenException.UnexpectedActivityMessage("no tenant ID"), kind, null);
         }
 
         if (string.IsNullOrEmpty(tenantId))
@@ -862,7 +850,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             {
                 span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.None);
                 _logger.LogDebug("files: no SharePoint token was returned");
-                return (null, FileSharePointTokenReason.CredentialFailed, false, kind, null);
+                return (null, FileSharePointTokenReason.CredentialFailed, null, kind, null);
             }
 
             switch (IsSharePointToken(token))
@@ -872,16 +860,16 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                     FormatException unreadable = new("the SharePoint token couldn't be read, so it couldn't be checked before sending");
                     span.RecordException(unreadable);
                     _logger.LogDebug("files: the SharePoint token couldn't be read, so it isn't sent");
-                    return (null, FileSharePointTokenReason.CredentialFailed, false, kind, unreadable);
+                    return (null, FileSharePointTokenReason.CredentialFailed, null, kind, unreadable);
                 case false:
                     span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.None);
                     _logger.LogDebug("files: the download URL isn't on SharePoint or OneDrive, so the token acquired for it isn't sent");
-                    return (null, null, true, kind, null);
+                    return (null, FileSharePointTokenReason.UnexpectedActivity, FileSharePointTokenException.UnexpectedActivityMessage("the download URL isn't on SharePoint or OneDrive"), kind, null);
             }
 
             span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.Acquired);
             _logger.LogDebug("files: sending an app-only SharePoint token for '{Scope}'", scope);
-            return (token, null, false, kind, null);
+            return (token, null, null, kind, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -892,7 +880,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             // Not a failure to get a token: the token provider got only a token issued for a client secret, which SharePoint doesn't support for file downloads, and it warned once already.
             span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.None);
             _logger.LogDebug("files: the SharePoint token was issued for a client secret, so it isn't sent");
-            return (null, FileSharePointTokenReason.ClientSecretToken, false, kind, ex);
+            return (null, FileSharePointTokenReason.ClientSecretToken, null, kind, ex);
         }
 #pragma warning disable CA1031 // any acquisition failure is returned, and the caller decides whether the request can go without a token
         catch (Exception ex)
@@ -907,7 +895,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             span.RecordException(ex);
             _logger.LogDebug("files: could not acquire a SharePoint token: {Message}", ex.Message);
-            return (null, FileSharePointTokenReason.CredentialFailed, false, kind, ex);
+            return (null, FileSharePointTokenReason.CredentialFailed, null, kind, ex);
         }
     }
 
@@ -919,15 +907,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         FileSharePointTokenReason.NoCredential => AppsTelemetry.FilesDownloadNoTokenReasons.NoCredential,
         FileSharePointTokenReason.CredentialFailed => AppsTelemetry.FilesDownloadNoTokenReasons.CredentialFailed,
         FileSharePointTokenReason.ClientSecretToken => AppsTelemetry.FilesDownloadNoTokenReasons.ClientSecretToken,
-        FileSharePointTokenReason.NoTenant => AppsTelemetry.FilesDownloadNoTokenReasons.NoTenant,
-        FileSharePointTokenReason.AgenticIdentity => AppsTelemetry.FilesDownloadNoTokenReasons.AgenticIdentity,
+        FileSharePointTokenReason.UnexpectedActivity => AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity,
     };
 #pragma warning restore CS8524
-
-    /// <summary>The message when the download URL isn't on SharePoint or OneDrive. That isn't a problem with the bot's credential, so it's a <see cref="FileException"/> rather than a <see cref="FileSharePointTokenException"/>.</summary>
-    private const string NotTeamsMessage = "cannot download file: the turn isn't from Teams, so the bot's SharePoint token wasn't sent, and only pre-authorized download URLs are fetched without one. No request was sent. On any other channel the sender controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read.";
-
-    private const string NotSharePointMessage = "cannot download file: the download URL isn't on SharePoint or OneDrive, so the bot's SharePoint token wasn't sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments are always on SharePoint or OneDrive, so check where this attachment came from.";
 
     /// <summary>
     /// Whether a token was issued for SharePoint, read from its <c>aud</c> claim without verifying it, or <c>null</c> when the token can't be read.

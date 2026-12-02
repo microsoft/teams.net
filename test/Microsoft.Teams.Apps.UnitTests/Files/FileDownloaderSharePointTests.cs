@@ -277,7 +277,7 @@ public partial class FileDownloaderSharePointTests
         (Uri? url, string? authorization) = Assert.Single(handler.Calls);
         Assert.Equal(PreAuthorizedUrl, url);
         Assert.Null(authorization);
-        Assert.Equal(AppsTelemetry.FilesDownloadNoTokenReasons.NoTenant, Assert.Single(capture.FilesDownload()).GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
+        Assert.Equal(AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity, Assert.Single(capture.FilesDownload()).GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
     }
 
     [Theory]
@@ -336,7 +336,7 @@ public partial class FileDownloaderSharePointTests
         Assert.Null(authorization);
         Dictionary<string, object?> expected = DownloadTags(
             AppsTelemetry.FilesDownloadTokens.NotSent,
-            AppsTelemetry.FilesDownloadNoTokenReasons.AgenticIdentity,
+            AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity,
             Telemetry.AuthCredentialKinds.None,
             preAuthorized: true);
         Assert.Equal(expected, TagsOf(Assert.Single(capture.FilesDownload())));
@@ -345,55 +345,46 @@ public partial class FileDownloaderSharePointTests
 
     /// <summary>
     /// Without a SharePoint token, a download URL that isn't pre-authorized isn't sent, because SharePoint would reject it with a 401 that doesn't say why.
-    /// The error says why there's no token instead. It's a <see cref="FileException"/>, not a <see cref="FileUrlExpiredException"/>, because sending the file again won't help.
+    /// The error says why there's no token instead. It's a <see cref="FileSharePointTokenException"/>, not a <see cref="FileUrlExpiredException"/>, because sending the file again won't help.
     /// </summary>
     [Theory]
-    [InlineData("an agentic turn", FileSharePointTokenReason.AgenticIdentity)]
-    [InlineData("no credential for file downloads", FileSharePointTokenReason.NoCredential)]
-    [InlineData("no tenant", FileSharePointTokenReason.NoTenant)]
-    [InlineData("a failed token request", FileSharePointTokenReason.CredentialFailed)]
-    [InlineData("no token returned", FileSharePointTokenReason.CredentialFailed)]
-    [InlineData("only a client secret's token", FileSharePointTokenReason.ClientSecretToken)]
-    public async Task StopsTheDownload_WithoutARequest_WhenThereIsNoToken_AndTheUrlIsNotPreAuthorized(string noToken, FileSharePointTokenReason reason)
+    [InlineData("no credential for file downloads", FileSharePointTokenReason.NoCredential, AppsTelemetry.FilesDownloadNoTokenReasons.NoCredential, "cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads")]
+    [InlineData("a failed token request", FileSharePointTokenReason.CredentialFailed, AppsTelemetry.FilesDownloadNoTokenReasons.CredentialFailed, "cannot download file: couldn't get a SharePoint token; see InnerException")]
+    [InlineData("no token returned", FileSharePointTokenReason.CredentialFailed, AppsTelemetry.FilesDownloadNoTokenReasons.CredentialFailed, "cannot download file: couldn't get a SharePoint token; see InnerException")]
+    [InlineData("only a client secret's token", FileSharePointTokenReason.ClientSecretToken, AppsTelemetry.FilesDownloadNoTokenReasons.ClientSecretToken, "cannot download file: the SDK got a client-secret token, which SharePoint doesn't accept for downloads")]
+    [InlineData("not from Teams", FileSharePointTokenReason.UnexpectedActivity, AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity, "cannot download file: unexpected activity: not from Teams")]
+    [InlineData("no agentic app ID", FileSharePointTokenReason.UnexpectedActivity, AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity, "cannot download file: unexpected activity: agentic recipient has no agentic app ID")]
+    [InlineData("no tenant ID", FileSharePointTokenReason.UnexpectedActivity, AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity, "cannot download file: unexpected activity: no tenant ID")]
+    [InlineData("not on SharePoint", FileSharePointTokenReason.UnexpectedActivity, AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity, "cannot download file: unexpected activity: the download URL isn't on SharePoint or OneDrive")]
+    public async Task StopsTheDownload_WithoutARequest_WhenThereIsNoToken_AndTheUrlIsNotPreAuthorized(string noToken, FileSharePointTokenReason reason, string noTokenReason, string message)
     {
+        using SpanCapture capture = new();
         RecordingHandler handler = new();
         Exception failure = noToken == "only a client secret's token"
             ? new SharePointClientSecretTokenException()
             : new InvalidOperationException("AADSTS7000229: The client application is missing service principal in the tenant.");
-        (SharePointCredential? credential, string? tenantId) = noToken switch
+        (SharePointCredential? credential, string? tenantId, Uri? url, bool teamsTurn) = noToken switch
         {
-            "an agentic turn" => ((SharePointCredential?)null, "file-tenant"),
-            "no credential for file downloads" => (CredentialOfKind(Telemetry.AuthCredentialKinds.None), "file-tenant"),
-            "no tenant" => (Credential(), null),
-            "a failed token request" or "only a client secret's token" => (new SharePointCredential((_, _, _) => Task.FromException<string?>(failure)), "file-tenant"),
-            _ => (Credential(token: null), "file-tenant"),
+            "no credential for file downloads" => (CredentialOfKind(Telemetry.AuthCredentialKinds.None), "file-tenant", null, true),
+            "a failed token request" or "only a client secret's token" => (new SharePointCredential((_, _, _) => Task.FromException<string?>(failure)), "file-tenant", null, true),
+            "no token returned" => (Credential(token: null), "file-tenant", null, true),
+            "not from Teams" => ((SharePointCredential?)null, "file-tenant", null, false),
+            "no agentic app ID" => ((SharePointCredential?)null, "file-tenant", null, true),
+            "no tenant ID" => (Credential(), null, null, true),
+            _ => (Credential(Jwt("https://graph.microsoft.com")), "file-tenant", new Uri("https://graph.microsoft.com/v1.0/me/drive/root/content"), true),
         };
 
-        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => OpenAsync(handler, credential, tenantId));
+        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => OpenAsync(handler, credential, tenantId, url, teamsTurn: teamsTurn));
 
+        Assert.Equal(typeof(FileSharePointTokenException), error.GetType());
         Assert.Empty(handler.Calls);
         Assert.Equal(reason, error.Reason);
+        Assert.Equal(message, error.Message);
         Assert.Same(noToken is "a failed token request" or "only a client secret's token" ? failure : null, error.InnerException);
-        Assert.Contains("no request was sent", error.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(DownloadUrl.Host, error.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("file-tenant", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task StopsTheDownload_WithAFileException_AndNoRequest_OffTeams()
-    {
-        using SpanCapture capture = new();
-        RecordingHandler handler = new();
-
-        // Not a problem with the bot's credential, so it's the base exception rather than FileSharePointTokenException.
-        FileException error = await Assert.ThrowsAsync<FileException>(() => OpenAsync(handler, sharePointCredential: null, "file-tenant", teamsTurn: false));
-
-        Assert.Equal(typeof(FileException), error.GetType());
-        Assert.Empty(handler.Calls);
-        Assert.Contains("the turn isn't from Teams", error.Message, StringComparison.Ordinal);
-        System.Diagnostics.Activity download = Assert.Single(capture.FilesDownload());
-        Assert.Equal(AppsTelemetry.FilesDownloadNoTokenReasons.NotTeams, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(noTokenReason, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
         Assert.Equal(AppsTelemetry.FilesDownloadTokens.NotSent, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadToken));
+        Assert.Equal(true, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadStopped));
     }
 
     [Fact]
@@ -405,26 +396,6 @@ public partial class FileDownloaderSharePointTests
 
         Assert.Null(Assert.Single(handler.Calls).Authorization);
     }
-
-    /// <summary>A token whose audience isn't SharePoint, as one for a download URL on another host would be, is never sent, and the download stops before any request.</summary>
-    [Fact]
-    public async Task StopsTheDownload_WithoutARequest_WhenTheTokenIsntForSharePoint()
-    {
-        using SpanCapture capture = new();
-        RecordingHandler handler = new();
-        string graphToken = Jwt("https://graph.microsoft.com");
-
-        // Not a problem with the bot's credential, so it's the base exception rather than FileSharePointTokenException.
-        FileException error = await Assert.ThrowsAsync<FileException>(
-            () => OpenAsync(handler, Credential(graphToken), "file-tenant", new Uri("https://graph.microsoft.com/v1.0/me/drive/root/content")));
-
-        Assert.Empty(handler.Calls);
-        Assert.Null(error.InnerException);
-        Assert.Contains("isn't on SharePoint or OneDrive", error.Message, StringComparison.Ordinal);
-        Assert.Equal(AppsTelemetry.AuthTokenResults.None, Assert.Single(capture.AuthOutbound()).GetTagItem(AppsTelemetry.Tags.AuthTokenResult));
-        Assert.Equal(AppsTelemetry.FilesDownloadNoTokenReasons.NotSharePoint, Assert.Single(capture.FilesDownload()).GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
-    }
-
     [Fact]
     public async Task SendsAPreAuthorizedUrlWithoutAToken_WhenTheTokenIsntForSharePoint()
     {

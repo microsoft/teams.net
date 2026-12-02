@@ -48,12 +48,13 @@ public partial class FileDownloaderSharePointTests
 
     /// <summary>
     /// A bot without a credential for file downloads, such as one with only a client secret, never requests a token, and sends a pre-authorized URL without one.
-    /// The SDK builds its credential with the kind <c>none</c>. An agentic turn has no credential at all.
+    /// The SDK builds its credential with the kind <c>none</c>. An unexpected activity, such as an agentic recipient with no agentic app ID, has no credential at all,
+    /// and its pre-authorized URL is still sent, so the download isn't stopped.
     /// </summary>
     [Theory]
     [InlineData(true, AppsTelemetry.FilesDownloadNoTokenReasons.NoCredential)]
-    [InlineData(false, AppsTelemetry.FilesDownloadNoTokenReasons.AgenticIdentity)]
-    public async Task RecordsWhyThereWasNoToken_WhenTheBotHasNoCredentialSharePointAccepts_OrTheTurnIsAgentic(bool credentialOfKindNone, string noTokenReason)
+    [InlineData(false, AppsTelemetry.FilesDownloadNoTokenReasons.UnexpectedActivity)]
+    public async Task RecordsWhyThereWasNoToken_WhenTheBotHasNoCredentialSharePointAccepts_OrTheActivityIsUnexpected(bool credentialOfKindNone, string noTokenReason)
     {
         using SpanCapture capture = new();
         using DownloadRequests requests = new();
@@ -106,22 +107,6 @@ public partial class FileDownloaderSharePointTests
         Assert.Contains("/shares/", Assert.Single(handler.Calls).Url!.OriginalString, StringComparison.Ordinal);
         Assert.Empty(capture.FilesDownload());
         Assert.Empty(requests.Measurements);
-    }
-
-    [Fact]
-    public async Task RecordsNoTenant_WhenNeitherTheAttachmentNorTheConversationHasOne()
-    {
-        using SpanCapture capture = new();
-        using DownloadRequests requests = new();
-        List<(string Scope, string TenantId)> calls = [];
-
-        await using OpenedFileStream opened = await OpenAsync(new RecordingHandler(), CredentialOfKind(Certificate, calls: calls), tenantId: null, PreAuthorizedUrl);
-
-        Assert.Empty(calls);
-        Assert.Empty(capture.AuthOutbound());
-        Dictionary<string, object?> expected = DownloadTags(AppsTelemetry.FilesDownloadTokens.NotSent, AppsTelemetry.FilesDownloadNoTokenReasons.NoTenant, preAuthorized: true);
-        Assert.Equal(expected, TagsOf(Assert.Single(capture.FilesDownload())));
-        Assert.Equal(expected, requests.SingleRequest());
     }
 
     /// <summary>

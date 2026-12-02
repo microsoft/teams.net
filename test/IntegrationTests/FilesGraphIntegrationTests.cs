@@ -28,7 +28,7 @@ namespace IntegrationTests;
 /// identity or user-delegated permissions on the developer's behalf.</para>
 /// <para><b>Except the bot turns.</b> The expired download URL and the file with only a <c>contentUrl</c> check that a bot
 /// turn never reaches Graph. The last region runs a bot turn on an app with no SharePoint credential, so it needs no
-/// Agentic User, and checks which download URLs the download helper still fetches without a token.</para>
+/// agentic user, and checks which download URLs the download helper still fetches without a token.</para>
 /// <para><b>What they still do not prove.</b> Nothing here is end-to-end file receive. These URLs come from a file
 /// the fixture seeded or a file an operator provisioned, not from a Teams attachment, because no automated route
 /// mints one. Manual e2e through <c>samples/AIFileAnalysisBot</c> remains the only evidence for that.</para>
@@ -76,12 +76,12 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
     private TeamsBotApplication App => _f.ServiceProvider.GetRequiredService<TeamsBotApplication>();
 
     /// <summary>
-    /// A personal chat message to the configured agent instance, carrying the fixture's file as a <c>contentUrl</c>.
+    /// A personal chat message to the configured agentic app instance, carrying the fixture's file as a <c>contentUrl</c>.
     /// </summary>
-    /// <param name="agenticUserId">The agentic user the message is for, or <c>null</c> for the agent instance acting as itself.</param>
+    /// <param name="agenticUserId">The agentic user the message is for, or <c>null</c> for the agentic app instance acting as itself.</param>
     /// <param name="role">The recipient's <c>role</c>, or <c>null</c> to send none.</param>
-    /// <param name="agentInstance">Whether the recipient is the agent instance, or a bot with no agentic IDs.</param>
-    private MessageActivity TurnFor(string? agenticUserId, string? role = null, bool agentInstance = true)
+    /// <param name="agenticAppInstance">Whether the recipient is the agentic app instance, or a bot with no agentic IDs.</param>
+    private MessageActivity TurnFor(string? agenticUserId, string? role = null, bool agenticAppInstance = true)
     {
         CoreActivity core = new() { Type = TeamsActivityTypes.Message };
 
@@ -104,7 +104,7 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
         {
             Id = "integration-bot",
             Name = "Integration Bot",
-            AgenticAppId = agentInstance ? _f.Identity!.AgenticAppId : null,
+            AgenticAppId = agenticAppInstance ? _f.Identity!.AgenticAppId : null,
             AgenticUserId = agenticUserId,
             TenantId = _f.Identity!.TenantId,
         };
@@ -374,12 +374,12 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
     }
 
     /// <summary>
-    /// The same agent instance with no user reads like a bot, so it never lists the file the agentic user reads above.
+    /// The same agentic app instance with no user reads like a bot, so it never lists the file the agentic user reads above.
     /// <para>The file carries only a <c>contentUrl</c>. Only an agentic user's turn reads through Graph, and a bot reads a file from its <c>downloadUrl</c>, so there is nothing to list.</para>
     /// </summary>
     [SkippableFact(Timeout = 30000)]
     [Trait("Category", "Files")]
-    public async Task AgentInstanceWithNoUser_ReadsLikeABot_AndDoesNotListAFileWithOnlyAContentUrl()
+    public async Task AgenticAppInstanceWithNoUser_ReadsLikeABot_AndDoesNotListAFileWithOnlyAContentUrl()
     {
         RequireResolvableItem();
 
@@ -413,7 +413,7 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
     [Trait("Category", "Files")]
     public async Task BotTurn_FileWithOnlyAContentUrl_IsNotListed()
     {
-        // Needs no Agentic User or file, so a made-up content URL on a bot turn stands in for one.
+        // Needs no agentic user or file, so a made-up content URL on a bot turn stands in for one.
         Context<MessageActivity> context = new(App, BotTurnWith(contentUrl: new Uri("https://contoso.invalid/personal/report.docx")));
 
         Assert.Empty(await context.Files.ListAsync());
@@ -507,6 +507,7 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
         FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => file.DownloadAsync());
 
         Assert.Equal(FileSharePointTokenReason.NoCredential, error.Reason);
+        Assert.Equal("cannot download file: the bot has no certificate, federated identity credential or managed identity for downloads", error.Message);
         _output.WriteLine($"a bot turn with no SharePoint credential stopped before the request: {error.Reason}");
     }
 

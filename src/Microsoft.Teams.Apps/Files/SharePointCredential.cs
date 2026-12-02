@@ -4,8 +4,8 @@
 namespace Microsoft.Teams.Apps.Files;
 
 /// <summary>
-/// Supplies the bot's app-only SharePoint token for a personal file's download URL.
-/// <para>Built only for a turn without an agentic identity.
+/// Supplies the app-only SharePoint token for a personal file's download URL: the bot's own, or on an agentic app instance's turn the agentic app instance's own.
+/// <para>Built only for a bot's turn or an agentic app instance's turn.
 /// Resolved at fetch time, so a turn that never downloads a file never acquires one.</para>
 /// </summary>
 internal sealed class SharePointCredential
@@ -43,7 +43,7 @@ internal sealed class SharePointCredential
         => _token(scope, tenantId, cancellationToken);
 
     /// <summary>
-    /// The kind of credential behind the token, for telemetry: <c>certificate</c>, <c>federated_identity</c>, <c>managed_identity</c> or <c>none</c>.
+    /// The kind of credential behind the token, for telemetry: <c>certificate</c>, <c>federated_identity</c>, <c>managed_identity</c>, <c>agentic_app</c> or <c>none</c>.
     /// <c>none</c> means the bot has no credential for file downloads, so no token is requested. <c>null</c> when it isn't known, as for a credential built without <c>kind</c>.
     /// </summary>
     internal Task<string?> GetKindAsync() => _kind?.Invoke() ?? Task.FromResult<string?>(null);

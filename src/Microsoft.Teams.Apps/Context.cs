@@ -65,7 +65,7 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
         TeamsBotApplication.FileDownloader,
         // Resolved at fetch time rather than eagerly, so a turn that never touches files pays nothing for it.
         //
-        // An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given. Any other agentic identity gets no Graph credential. An agentic user's turn whose recipient lacks an ID gets the agentic user's credential with no token, so the read fails rather than going to the bot. A bot turn reads from download URLs, so it gets none.
+        // An agentic user reads with the agentic user's token. An app-only token sees what the app may read tenant-wide, a different set from what was shared with the agentic user, so it would 403 on exactly the files the agentic user was given. An agentic app instance gets no Graph credential. An agentic user's turn whose recipient lacks an ID gets the agentic user's credential with no token, so the read fails rather than going to the bot. A bot turn reads from download URLs, so it gets none.
         FilesCredential.Select(
             Activity.Recipient?.GetAgenticIdentity(),
             agenticUserTurn,
@@ -76,14 +76,14 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
             Activity.Recipient?.GetAgenticIdentity(),
             Activity.ServiceUrl,
             TeamsBotApplication.GetBotApiTokenAsync),
-        // On a Teams turn other than an agentic one, a personal file's download URL is sent the bot's app-only SharePoint token.
+        // On a Teams turn, a personal file's download URL is sent the bot's app-only SharePoint token, or on an agentic app instance's turn its own. An agentic user's turn gets none.
         FilesCredential.SelectSharePoint(
             Activity.ChannelId,
-            Activity.Recipient?.GetAgenticIdentity(),
-            agenticUserTurn,
+            Activity.Recipient,
             Activity.TenantId,
             TeamsBotApplication.GetSharePointTokenAsync,
-            TeamsBotApplication.GetSharePointCredentialKindAsync));
+            TeamsBotApplication.GetSharePointCredentialKindAsync,
+            TeamsBotApplication.GetAgenticSharePointTokenAsync));
 
     // ==================== Turn State ====================
 

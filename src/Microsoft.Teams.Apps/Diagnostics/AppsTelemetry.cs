@@ -227,20 +227,14 @@ internal static class AppsTelemetry
     /// </summary>
     public static class FilesDownloadNoTokenReasons
     {
-        /// <summary>The bot has no credential for file downloads.</summary>
+        /// <summary>The bot has no credential for file downloads, or an obsolete overload that sends no token was used.</summary>
         public const string NoCredential = "no_credential";
         /// <summary>The credential returned no token or threw.</summary>
         public const string CredentialFailed = "credential_failed";
         /// <summary>The only token the credential gave was issued for a client secret, which SharePoint doesn't support for file downloads, so it wasn't sent.</summary>
         public const string ClientSecretToken = "client_secret_token";
-        /// <summary>Neither the attachment nor the conversation has a tenant.</summary>
-        public const string NoTenant = "no_tenant";
-        /// <summary>The turn is from an agentic identity, which never sends the bot's SharePoint token.</summary>
-        public const string AgenticIdentity = "agentic_identity";
-        /// <summary>The download URL isn't on SharePoint or OneDrive, so the token acquired for it wasn't sent.</summary>
-        public const string NotSharePoint = "not_sharepoint";
-        /// <summary>The turn isn't from Teams, so no SharePoint credential was built.</summary>
-        public const string NotTeams = "not_teams";
+        /// <summary>The activity isn't one Teams sends: it isn't from Teams, the download URL isn't on SharePoint or OneDrive, there's no tenant ID, or an agentic recipient has no agentic app ID.</summary>
+        public const string UnexpectedActivity = "unexpected_activity";
     }
 
     /// <summary>

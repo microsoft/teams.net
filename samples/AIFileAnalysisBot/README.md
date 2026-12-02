@@ -57,7 +57,7 @@ To download files, the bot also needs a certificate, a federated identity creden
 "AzureAd__ClientCredentials__1__CertificatePassword": "<certificate-password>"
 ```
 
-For FIC, use a `SignedAssertionFromManagedIdentity` entry with `ManagedIdentityClientId` instead. File downloads skip the client secret, and the bot keeps using it for everything else. A bot that authenticates with its own managed identity needs nothing more. Without one of these credentials, only pre-authorized download URLs are fetched. See [Configure a download credential for traditional bots](https://microsoft.github.io/teams-sdk/csharp/in-depth-guides/file-handling/receiving-files#configure-a-download-credential-for-traditional-bots).
+For FIC, use a `SignedAssertionFromManagedIdentity` entry with `ManagedIdentityClientId` instead. File downloads skip the client secret, and the bot keeps using it for everything else. A bot that authenticates with its own managed identity needs nothing more. Without one of these credentials, only pre-authorized download URLs are fetched. See [Configure a download credential for bots](https://microsoft.github.io/teams-sdk/csharp/in-depth-guides/file-handling/receiving-files#configure-a-download-credential-for-traditional-bots).
 
 Run:
 
@@ -80,7 +80,7 @@ Image bytes are sent inline as `DataContent` rather than as a link, so the downl
 A file arrives as metadata, not as bytes. Which route turns that metadata into bytes depends on who is reading it.
 
 - **A bot reads through the download URL.** Teams provides a URL on the attachment and the SDK fetches it directly, shown in this example. It sends a SharePoint token for the bot with the request when it can get one (see [Setup](#setup)). Without one, it only fetches a pre-authorized download URL.
-- **An agentic user reads through Microsoft Graph.** The SDK resolves the file through Graph's `/shares` endpoint using the agent's own credential.
+- **An agentic user reads through Microsoft Graph.** The SDK resolves the file through Graph's `/shares` endpoint with the agentic user's token.
 - **A pasted image reads through the Bot API.** The SDK downloads it with the same token the app uses to reply in that conversation, not Graph. Some image formats, such as BMP and AVIF, cannot be converted by the Teams service, so Teams shows a placeholder, and they cannot be downloaded. For those, `DownloadAsync()` throws `InlineImageTransformationException`. Teams saves a pasted GIF as a static PNG, so it is listed as `.gif` and `image/gif` but downloads as a PNG.
 
 ### The download URL expires, and that is final

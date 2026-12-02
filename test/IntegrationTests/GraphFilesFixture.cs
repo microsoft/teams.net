@@ -51,7 +51,7 @@ public sealed class GraphFilesFixture : IAsyncLifetime, IDisposable, ITestOutput
     /// <summary>The Agentic User's Graph token, or <c>null</c> when acquisition failed.</summary>
     public string? AgentToken { get; private set; }
 
-    /// <summary>The configured Agentic User, or <c>null</c> when none is configured.</summary>
+    /// <summary>The configured agentic user, or <c>null</c> when none is configured.</summary>
     public AgenticIdentity? Identity { get; private set; }
 
     /// <summary>
