@@ -32,7 +32,7 @@ namespace IntegrationTests;
 /// </summary>
 public class FilesSharePointTokenIntegrationTests
 {
-    /// <summary>SharePoint's application ID, which Entra puts in <c>aud</c> for a token requested for a SharePoint host.</summary>
+    /// <summary>SharePoint's application ID, which Entra usually puts in <c>aud</c> for a token requested for a SharePoint host.</summary>
     private const string SharePointAppId = "00000003-0000-0ff1-ce00-000000000000";
 
     private static readonly byte[] StandInBytes = "stand-in file bytes"u8.ToArray();
@@ -78,11 +78,13 @@ public class FilesSharePointTokenIntegrationTests
         using JsonDocument? claims = ClaimsOf(sent.Token);
         Assert.NotNull(claims);
 
-        // The downloader only sends a token whose `aud` is SharePoint's app ID, alone or followed by `/`.
+        // The audiences the downloader accepts for this host: SharePoint's app ID, alone or followed by `/`, or the host that was requested.
         string? audience = StringClaim(claims.RootElement, "aud");
+        string requestedHost = root.GetLeftPart(UriPartial.Authority);
         Assert.True(
             string.Equals(audience, SharePointAppId, StringComparison.OrdinalIgnoreCase)
-                || (audience?.StartsWith(SharePointAppId + "/", StringComparison.OrdinalIgnoreCase) ?? false),
+                || (audience?.StartsWith(SharePointAppId + "/", StringComparison.OrdinalIgnoreCase) ?? false)
+                || string.Equals(audience?.TrimEnd('/'), requestedHost, StringComparison.OrdinalIgnoreCase),
             $"the token's audience isn't SharePoint: {audience}");
         Assert.True(
             Guid.TryParse(StringClaim(claims.RootElement, "tid"), out Guid issuedIn) && issuedIn == tenant,

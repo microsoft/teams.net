@@ -929,12 +929,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     private const string NotSharePointMessage = "cannot download file: the download URL isn't on SharePoint or OneDrive, so the bot's SharePoint token wasn't sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments are always on SharePoint or OneDrive, so check where this attachment came from.";
 
-    /// <summary>SharePoint's app ID, which is the audience of every token issued for SharePoint or OneDrive.</summary>
-    private const string SharePointAppId = "00000003-0000-0ff1-ce00-000000000000";
-
     /// <summary>
     /// Whether a token was issued for SharePoint, read from its <c>aud</c> claim without verifying it, or <c>null</c> when the token can't be read.
-    /// <para>The audience is SharePoint's app ID, alone or followed by <c>/</c> and the host. Not verified, because this only decides whether to send the token, and SharePoint verifies it.</para>
+    /// <para>Entra sets the audience to SharePoint's app ID, alone or followed by <c>/</c> and the host, or to the URL that was requested. A URL counts only on a known SharePoint host,
+    /// because Entra also sets URL audiences for other services, such as <c>https://graph.microsoft.com</c>. Not verified, because this only decides whether to send the token, and SharePoint verifies it.</para>
     /// </summary>
     internal static bool? IsSharePointToken(string token)
     {
@@ -959,9 +957,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 return null;
             }
 
-            string aud = audience.GetString()!;
-            return string.Equals(aud, SharePointAppId, StringComparison.OrdinalIgnoreCase)
-                || aud.StartsWith(SharePointAppId + "/", StringComparison.OrdinalIgnoreCase);
+            return Core.Hosting.BotTokenProvider.IsSharePointScope(audience.GetString());
         }
         catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException)
         {

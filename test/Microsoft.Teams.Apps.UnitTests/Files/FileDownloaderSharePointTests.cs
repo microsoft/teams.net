@@ -435,10 +435,12 @@ public partial class FileDownloaderSharePointTests
         Assert.Null(Assert.Single(handler.Calls).Authorization);
     }
 
-    /// <summary>SharePoint tokens carry its app ID as the audience, alone or with the host, in any case.</summary>
+    /// <summary>SharePoint tokens carry its app ID as the audience, alone or with the host, or the SharePoint URL that was requested, in any case.</summary>
     [Theory]
     [InlineData("00000003-0000-0FF1-CE00-000000000000")]
     [InlineData("00000003-0000-0ff1-ce00-000000000000/contoso.sharepoint.com@file-tenant")]
+    [InlineData("https://contoso.sharepoint.com")]
+    [InlineData("https://CONTOSO.sharepoint.com/")]
     public async Task SendsTheToken_WhenItsAudienceIsSharePoint(string audience)
     {
         RecordingHandler handler = new();
