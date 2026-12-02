@@ -380,7 +380,14 @@ public partial class FileDownloaderSharePointTests
         Assert.Empty(handler.Calls);
         Assert.Equal(reason, error.Reason);
         Assert.Equal(message, error.Message);
-        Assert.Same(noToken is "a failed token request" or "only a client secret's token" ? failure : null, error.InnerException);
+        if (noToken == "no token returned")
+        {
+            Assert.Equal("the token request returned no token", Assert.IsType<InvalidOperationException>(error.InnerException).Message);
+        }
+        else
+        {
+            Assert.Same(noToken is "a failed token request" or "only a client secret's token" ? failure : null, error.InnerException);
+        }
         Activity download = Assert.Single(capture.FilesDownload());
         Assert.Equal(noTokenReason, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadNoTokenReason));
         Assert.Equal(AppsTelemetry.FilesDownloadTokens.NotSent, download.GetTagItem(AppsTelemetry.Tags.FilesDownloadToken));

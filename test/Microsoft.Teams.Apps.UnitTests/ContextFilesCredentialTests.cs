@@ -312,11 +312,11 @@ public class ContextFilesCredentialTests
     }
 
     [Theory]
-    [InlineData($$"""{ "id": "28:agent", "role": "agenticUser", "agenticUserId": "{{AgenticUserIdValue}}", "tenantId": "tenant-id" }""", "no agentic app ID,")]
-    [InlineData("""{ "id": "28:agent", "role": "agenticUser", "agenticAppId": "agent-app", "tenantId": "tenant-id" }""", "no agentic user ID,")]
-    [InlineData("""{ "id": "28:agent", "role": "agenticUser" }""", "no agentic app ID and agentic user ID,")]
-    [InlineData("""{ "id": "28:agent", "role": "agenticUser", "agenticAppBlueprintId": "blueprint-id" }""", "no agentic app ID and agentic user ID,")]
-    [InlineData($$"""{ "id": "28:agent", "agenticUserId": "{{AgenticUserIdValue}}" }""", "no agentic app ID,")]
+    [InlineData($$"""{ "id": "28:agent", "role": "agenticUser", "agenticUserId": "{{AgenticUserIdValue}}", "tenantId": "tenant-id" }""", "agentic app ID")]
+    [InlineData("""{ "id": "28:agent", "role": "agenticUser", "agenticAppId": "agent-app", "tenantId": "tenant-id" }""", "agentic user ID")]
+    [InlineData("""{ "id": "28:agent", "role": "agenticUser" }""", "agentic app ID or agentic user ID")]
+    [InlineData("""{ "id": "28:agent", "role": "agenticUser", "agenticAppBlueprintId": "blueprint-id" }""", "agentic app ID or agentic user ID")]
+    [InlineData($$"""{ "id": "28:agent", "agenticUserId": "{{AgenticUserIdValue}}" }""", "agentic app ID")]
     public async Task FailsBeforeAnyRequest_OnAnAgenticUsersTurnThatLacksAnId(string recipient, string missing)
     {
         // Never read as the bot: no app token, and no request is sent.
@@ -332,7 +332,7 @@ public class ContextFilesCredentialTests
 
         Assert.Equal(FileActor.AgenticUser, file.Credential!.Actor);
         Assert.Equal(FileActor.AgenticUser, error.Actor);
-        Assert.Contains(missing, error.Message, StringComparison.Ordinal);
+        Assert.Equal($"cannot fetch file bytes through Graph: unexpected activity: agentic user recipient has no {missing}", error.Message);
         Assert.Empty(provider.Scopes);
         Assert.Empty(handler.Requests);
     }

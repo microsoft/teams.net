@@ -92,12 +92,12 @@ internal static class FilesCredential
 
         // Still the agentic user's credential, so the read stays on the Graph route and fails there before any
         // request. No credential at all would read the file as the bot.
-        string missing = string.Join(" and ", new[]
+        string missing = string.Join(" or ", new[]
         {
             string.IsNullOrEmpty(agenticIdentity?.AgenticAppId) ? "agentic app ID" : null,
             string.IsNullOrEmpty(agenticIdentity?.AgenticUserId) ? "agentic user ID" : null,
         }.OfType<string>());
-        InvalidOperationException noToken = new($"the activity is an agentic user's turn but its recipient has no {missing}, so no token was requested");
+        UnexpectedActivityException noToken = new($"agentic user recipient has no {missing}");
         return As(FileActor.AgenticUser, _ => Task.FromException<string?>(noToken));
     }
 

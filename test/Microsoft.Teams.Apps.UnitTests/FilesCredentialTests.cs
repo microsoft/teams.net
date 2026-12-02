@@ -218,11 +218,11 @@ public class FilesCredentialTests
 
     public static TheoryData<AgenticIdentity?, string> IncompleteAgenticUsers => new()
     {
-        { null, "no agentic app ID and agentic user ID," }, // the role alone marked the turn
-        { new AgenticIdentity { AgenticAppBlueprintId = "blueprint-1" }, "no agentic app ID and agentic user ID," },
-        { new AgenticIdentity { AgenticUserId = "agentic-user-1" }, "no agentic app ID," },
-        { new AgenticIdentity { AgenticAppId = "agentic-app-1" }, "no agentic user ID," },
-        { new AgenticIdentity { AgenticAppId = "", AgenticUserId = "agentic-user-1" }, "no agentic app ID," },
+        { null, "agentic app ID or agentic user ID" }, // the role alone marked the turn
+        { new AgenticIdentity { AgenticAppBlueprintId = "blueprint-1" }, "agentic app ID or agentic user ID" },
+        { new AgenticIdentity { AgenticUserId = "agentic-user-1" }, "agentic app ID" },
+        { new AgenticIdentity { AgenticAppId = "agentic-app-1" }, "agentic user ID" },
+        { new AgenticIdentity { AgenticAppId = "", AgenticUserId = "agentic-user-1" }, "agentic app ID" },
     };
 
     [Theory]
@@ -246,10 +246,9 @@ public class FilesCredentialTests
         Assert.NotNull(credential);
         Assert.Equal(FileActor.AgenticUser, credential.Actor);
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => credential.GetTokenAsync());
+        UnexpectedActivityException error = await Assert.ThrowsAsync<UnexpectedActivityException>(() => credential.GetTokenAsync());
 
-        Assert.Contains(missing, error.Message, StringComparison.Ordinal);
-        Assert.Contains("so no token was requested", error.Message, StringComparison.Ordinal);
+        Assert.Equal($"agentic user recipient has no {missing}", error.Message);
         Assert.False(agenticTokenRequested);
     }
 

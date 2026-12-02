@@ -128,7 +128,7 @@ public enum FileSharePointTokenReason
     /// <summary>The bot has no certificate, federated identity credential or managed identity for file downloads. SharePoint doesn't support tokens issued for a client secret for file downloads. Also the reason when an obsolete <c>FileDownloader.OpenFileStreamAsync</c> overload is used, because those send no SharePoint token.</summary>
     NoCredential,
 
-    /// <summary>The token request failed or returned no token. The failure is the <see cref="Exception.InnerException"/>, which is <c>null</c> only when the request returned no token without failing. Common causes, though not the only ones, are that the bot's app has no service principal in the file's tenant, or that its certificate, federated identity credential or managed identity is missing, expired or doesn't match.</summary>
+    /// <summary>The token request failed or returned no token. The failure is the <see cref="Exception.InnerException"/>. Common causes, though not the only ones, are that the bot's app has no service principal in the file's tenant, or that its certificate, federated identity credential or managed identity is missing, expired or doesn't match.</summary>
     CredentialFailed,
 
     /// <summary>The only SharePoint token the bot could get was issued for a client secret, which SharePoint doesn't support for file downloads, so it wasn't sent. Configure a certificate, a federated identity credential or a managed identity for the bot.</summary>
@@ -371,6 +371,13 @@ public class FileCredentialException : FileException
         : base(string.IsNullOrEmpty(cause)
             ? $"cannot fetch file bytes through Graph: {NoCredentialGuidance(actor)}"
             : $"cannot fetch file bytes through Graph: {NoCredentialGuidance(actor)} ({cause})")
+    {
+        Actor = actor;
+        Cause = cause;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileCredentialException"/> class with its own message, for a failure the default guidance doesn't fit.</summary>
+    internal FileCredentialException(FileActor? actor, string? cause, string message) : base(message)
     {
         Actor = actor;
         Cause = cause;

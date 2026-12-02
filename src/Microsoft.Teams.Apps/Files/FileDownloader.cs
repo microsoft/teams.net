@@ -561,7 +561,12 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         CancellationToken cancellationToken)
     {
         FileActor? actor = credential?.Actor;
-        (string? token, string? tokenFailure) = await TryResolveTokenAsync(credential, cancellationToken).ConfigureAwait(false);
+        (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, cancellationToken).ConfigureAwait(false);
+
+        if (unexpectedActivity)
+        {
+            throw new FileCredentialException(actor, tokenFailure, $"cannot fetch file bytes through Graph: unexpected activity: {tokenFailure}");
+        }
 
         // Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
         if (token is null || CarriesNoGraphPermissions(token))
@@ -756,17 +761,17 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// Resolve a Graph token without throwing.
     /// <para>On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an unrelated exception.</para>
     /// </summary>
-    private async Task<(string? Token, string? Failure)> TryResolveTokenAsync(GraphCredential? credential, CancellationToken cancellationToken)
+    private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, CancellationToken cancellationToken)
     {
         if (credential is null)
         {
-            return (null, null);
+            return (null, null, false);
         }
 
         try
         {
             string? token = await credential.GetTokenAsync(cancellationToken).ConfigureAwait(false);
-            return (string.IsNullOrEmpty(token) ? null : token, null);
+            return (string.IsNullOrEmpty(token) ? null : token, null, false);
         }
         catch (OperationCanceledException)
         {
@@ -777,7 +782,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 #pragma warning restore CA1031
         {
             _logger.LogDebug("files: could not acquire a Graph token: {Message}", ex.Message);
-            return (null, ex.Message);
+            return (null, ex.Message, ex is UnexpectedActivityException);
         }
     }
 
@@ -850,7 +855,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             {
                 span?.SetTag(AppsTelemetry.Tags.AuthTokenResult, AppsTelemetry.AuthTokenResults.None);
                 _logger.LogDebug("files: no SharePoint token was returned");
-                return (null, FileSharePointTokenReason.CredentialFailed, null, kind, null);
+                return (null, FileSharePointTokenReason.CredentialFailed, null, kind, new InvalidOperationException("the token request returned no token"));
             }
 
             switch (IsSharePointToken(token))
