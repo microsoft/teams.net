@@ -444,13 +444,13 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
     }
 
     /// <summary>
-    /// A personal chat message to the bot carrying a file the way a bot turn does: a <c>downloadUrl</c>, no agentic IDs
+    /// A personal Teams chat message to the bot carrying a file the way a bot turn does: a <c>downloadUrl</c>, no agentic IDs
     /// on the recipient, and the tenant on the conversation, where the app reads it. With no <c>downloadUrl</c>, the file
     /// has only the <c>contentUrl</c>.
     /// </summary>
     private static MessageActivity BotTurnWith(Uri? downloadUrl = null, Uri? contentUrl = null)
     {
-        CoreActivity core = new() { Type = TeamsActivityTypes.Message };
+        CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = "msteams" };
 
         core.Properties["attachments"] = JsonSerializer.SerializeToElement<IList<TeamsAttachment>>(
         [

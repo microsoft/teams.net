@@ -143,12 +143,12 @@ public class FilesSharePointTokenIntegrationTests
     }
 
     /// <summary>
-    /// A personal chat message to the bot carrying a file the way a bot turn does: a <c>downloadUrl</c>, no agentic IDs
+    /// A personal Teams chat message to the bot carrying a file the way a bot turn does: a <c>downloadUrl</c>, no agentic IDs
     /// on the recipient, and the tenant on the conversation, where the app reads it.
     /// </summary>
     private static MessageActivity BotTurnWith(Uri downloadUrl, Guid tenant)
     {
-        CoreActivity core = new() { Type = TeamsActivityTypes.Message };
+        CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = "msteams" };
 
         core.Properties["attachments"] = JsonSerializer.SerializeToElement<IList<TeamsAttachment>>(
         [
