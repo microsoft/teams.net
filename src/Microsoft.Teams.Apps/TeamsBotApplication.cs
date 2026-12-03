@@ -13,6 +13,7 @@ using Microsoft.Teams.Apps.Routing;
 using Microsoft.Teams.Apps.Schema;
 using Microsoft.Teams.Apps.State;
 using Microsoft.Teams.Core;
+using Microsoft.Teams.Core.Diagnostics;
 using Microsoft.Teams.Core.Hosting;
 using Microsoft.Teams.Core.Http;
 using Microsoft.Teams.Core.Schema;
@@ -340,6 +341,32 @@ public class TeamsBotApplication : BotApplication
     /// <param name="cancellationToken">A token to cancel the acquisition.</param>
     internal Task<string?> GetAppGraphTokenAsync(string? tenantId = null, CancellationToken cancellationToken = default)
         => TokenProvider?.GetAppTokenAsync(GraphScope, tenantId, cancellationToken) ?? Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// Acquires the app-only token sent to SharePoint with a file's download URL. It never comes from a client secret, because SharePoint doesn't support tokens issued for a client secret for file downloads.
+    /// <para>Only the download helpers call this, so the token provider warns once when the SharePoint credential fails for a download.</para>
+    /// </summary>
+    /// <param name="scope">The SharePoint scope to request, e.g. <c>https://contoso.sharepoint.com/.default</c>.</param>
+    /// <param name="tenantId">Tenant to acquire against. <c>null</c> leaves the configured authority alone.</param>
+    /// <param name="cancellationToken">A token to cancel the acquisition.</param>
+    internal Task<string?> GetSharePointTokenAsync(string scope, string? tenantId, CancellationToken cancellationToken = default)
+        => TokenProvider?.GetSharePointTokenForDownloadAsync(scope, tenantId, cancellationToken) ?? Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// The kind of credential <see cref="GetSharePointTokenAsync"/> uses, for telemetry. <c>none</c> when the app has no token provider, so no token is requested.
+    /// </summary>
+    internal Task<string?> GetSharePointCredentialKindAsync()
+        => TokenProvider?.GetSharePointCredentialKindAsync() ?? Task.FromResult<string?>(Telemetry.AuthCredentialKinds.None);
+
+    /// <summary>
+    /// Acquires an agentic app instance's own app-only SharePoint token, sent with a file's download URL on that agentic app instance's turn. Never the bot's token.
+    /// </summary>
+    /// <param name="scope">The SharePoint scope to request, e.g. <c>https://contoso.sharepoint.com/.default</c>.</param>
+    /// <param name="agenticAppId">The agentic app instance's agentic app ID.</param>
+    /// <param name="tenantId">Tenant to acquire against. <c>null</c> leaves the configured authority alone.</param>
+    /// <param name="cancellationToken">A token to cancel the acquisition.</param>
+    internal Task<string?> GetAgenticSharePointTokenAsync(string scope, string agenticAppId, string? tenantId, CancellationToken cancellationToken = default)
+        => TokenProvider?.GetAgenticAppTokenAsync(agenticAppId, scope, tenantId, cancellationToken) ?? Task.FromResult<string?>(null);
 
     /// <summary>
     /// Acquires a Graph token for an Agentic User, via the federated identity exchange the token provider already performs.

@@ -34,8 +34,8 @@ internal static class GraphShare
 
         Uri resolved = baseUrlRoot ?? DefaultBaseUrlRoot;
 
-        // The download URL is already required to be https and carries no bearer. This request does carry one, so it
-        // gets at least the same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
+        // The download URL is already required to be https. This request carries a Graph token, so it gets at least the
+        // same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
         // Loopback over http stays allowed so a mock Graph in local development still works.
         if (!resolved.IsAbsoluteUri
             || (resolved.Scheme != Uri.UriSchemeHttps && !(resolved.Scheme == Uri.UriSchemeHttp && resolved.IsLoopback)))

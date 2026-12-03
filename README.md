@@ -70,6 +70,8 @@ AzureAd__ClientCredentials__0__SourceType=ClientSecret
 AzureAd__ClientCredentials__0__ClientSecret=<your-entra-app-secret>
 ```
 
+File downloads also need a certificate, a federated identity credential or a managed identity in `ClientCredentials`. SharePoint doesn't support tokens issued for a client secret for file downloads. Starting March 1, 2027, downloads with these tokens get HTTP 401. See [Configure a download credential for bots](https://microsoft.github.io/teams-sdk/csharp/in-depth-guides/file-handling/receiving-files#configure-a-download-credential-for-traditional-bots).
+
 ## Testing in Localhost (Anonymous)
 
 When no MSAL configuration is provided, all communication happens as anonymous REST calls, suitable for local development.

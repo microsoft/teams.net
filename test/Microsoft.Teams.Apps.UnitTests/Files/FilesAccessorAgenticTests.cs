@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Teams.Apps.Files;
@@ -9,21 +10,39 @@ using Microsoft.Teams.Core.Schema;
 
 namespace Microsoft.Teams.Apps.UnitTests.Files;
 
-/// <summary> Attachment mapping for a file that arrives with a <c>contentUrl</c> and no <c>downloadUrl</c>, which is the shape the platform sends an Agentic User.</summary>
+/// <summary>
+/// Which uploaded files are listed, and how they are read, on each kind of turn.
+/// On an agentic user's turn a file is read through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>.
+/// On any other turn it is read from its <c>downloadUrl</c>, so a file without one is not listed.
+/// </summary>
 public class FilesAccessorAgenticTests
 {
     private static readonly NullLogger Log = NullLogger.Instance;
 
-    // These tests only exercise attachment mapping, never a download, so the client is never used.
+    // For tests that only exercise attachment mapping, never a download, so the client is never used.
     private static readonly FileDownloader Downloader = new(new HttpClient());
 
     private const string ContentUrl = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf";
+
+    private const string DownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth";
 
     private static readonly GraphCredential AppCredential = new(FileActor.App, _ => Task.FromResult<string?>("app-token"));
 
     private static readonly GraphCredential AgenticCredential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("agent-token"));
 
-    /// <summary>An attachment shaped the way the platform sends one to an Agentic User: a browsable <c>contentUrl</c>, and no <c>downloadUrl</c> anywhere in <c>content</c>.</summary>
+    /// <summary>Records the URL of every request, and answers each with a small body.</summary>
+    private sealed class RecordingHandler : HttpMessageHandler
+    {
+        public List<Uri?> Calls { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls.Add(request.RequestUri);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes") });
+        }
+    }
+
+    /// <summary>An uploaded file with a browsable <c>contentUrl</c>. Its <c>content</c> carries no <c>downloadUrl</c> unless one is passed.</summary>
     private static TeamsAttachment AgenticAttachment(
         string? name = "report.pdf",
         string? contentUrl = ContentUrl,
@@ -36,9 +55,11 @@ public class FilesAccessorAgenticTests
             Content = (object?)content ?? new { uniqueId = "odsp-unique-id", fileType = "pdf" },
         };
 
-    private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal")
+    private static FileDownloadInfo WithDownloadUrl() => new() { DownloadUrl = new Uri(DownloadUrl), UniqueId = "odsp-unique-id", FileType = "pdf" };
+
+    private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal", string? channelId = null)
     {
-        CoreActivity core = new() { Type = TeamsActivityTypes.Message };
+        CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = channelId };
         core.Properties["attachments"] = JsonSerializer.SerializeToElement(attachments);
 
         Conversation conversation = new("conv-1");
@@ -48,79 +69,143 @@ public class FilesAccessorAgenticTests
         return MessageActivity.FromActivity(core);
     }
 
-    [Fact]
-    public async Task SurfacesAContentUrlOnlyAttachmentAsAFile()
+    // ==================== an agentic user's turn ====================
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task ListsAFileWithOnlyAContentUrl_OnAnAgenticUserTurn(string scope)
     {
-        // An Agentic User's attachment carries a `contentUrl` and no `downloadUrl`, so a mapper that requires `downloadUrl` returns an empty ListAsync() for every file in every scope.
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()]), Log, Downloader);
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], scope), Log, Downloader, AgenticCredential);
 
         IncomingFile file = Assert.Single(await accessor.ListAsync());
 
         Assert.Equal("report.pdf", file.Name);
+        Assert.Equal(new ConversationType(scope), file.Scope);
         Assert.Equal(new Uri(ContentUrl), file.ContentUrl);
         Assert.Equal("odsp-unique-id", file.UniqueId);
         Assert.Equal("pdf", file.Extension);
     }
 
     [Theory]
+    [InlineData("personal")]
     [InlineData("groupChat")]
     [InlineData("channel")]
-    public async Task SkipsAContentUrlOnlyAttachmentOutsidePersonalScopeOnATurnWithNoCredential(string scope)
+    public async Task ReadsThroughGraph_NeverTheDownloadUrl_OnAnAgenticUserTurn(string scope)
     {
-        // The platform's agentic path applies no scope filter, so an agent in a group chat does receive these. Without an agentic user credential the dispatcher refuses them outside `personal`, so surfacing one would put a handle in ListAsync() that then fails at DownloadAsync() with the scope error.
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], scope), Log, Downloader);
-
-        Assert.Empty(await accessor.ListAsync());
-    }
-
-    [Theory]
-    [InlineData("groupChat")]
-    [InlineData("channel")]
-    public async Task SurfacesAContentUrlOnlyAttachmentInGroupChatAndChannelOnAnAgenticUserTurn(string scope)
-    {
-        // An @mentioned agent receives these outside `personal`, and Graph reads them as the agent's own identity.
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], scope), Log, Downloader, AgenticCredential);
+        RecordingHandler handler = new();
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
 
         IncomingFile file = Assert.Single(await accessor.ListAsync());
+        Assert.Equal("bytes", (await file.DownloadAsync()).Text());
 
-        Assert.Equal(new ConversationType(scope), file.Scope);
-        Assert.Equal(new Uri(ContentUrl), file.ContentUrl);
+        Assert.Contains("/shares/", Assert.Single(handler.Calls)!.OriginalString, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task SkipsAFileWithNoContentUrl_OnAnAgenticUserTurn(string scope)
+    {
+        // Graph needs the `contentUrl`, so listing this file would hand out one that can't be downloaded.
+        TeamsAttachment attachment = AgenticAttachment(contentUrl: null, content: WithDownloadUrl());
+
+        Assert.Empty(await new FilesAccessor(ActivityWith([attachment], scope), Log, Downloader, AgenticCredential).ListAsync());
+    }
+
+    [Fact]
+    public async Task SkipsAFileInAScopeItDoesNotRecognize_OnAnAgenticUserTurn()
+    {
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())], "meeting"), Log, Downloader, AgenticCredential);
+
+        Assert.Empty(await accessor.ListAsync());
+    }
+
+    // ==================== any other turn ====================
+
+    [Theory]
+    [InlineData("personal", false)]
+    [InlineData("personal", true)]
+    [InlineData("groupChat", false)]
+    [InlineData("groupChat", true)]
+    [InlineData("channel", false)]
+    [InlineData("channel", true)]
+    public async Task SkipsAFileWithOnlyAContentUrl_OnABotTurn(string scope, bool withAppCredential)
+    {
+        // A bot reads a file from its `downloadUrl`. Without one there is nothing it can read, so the file is not listed.
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], scope), Log, Downloader, withAppCredential ? AppCredential : null);
+
+        Assert.Empty(await accessor.ListAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadsAPersonalFileFromItsDownloadUrl_OnABotTurn(bool withAppCredential)
+    {
+        RecordingHandler handler = new();
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())]), Log, new FileDownloader(new HttpClient(handler)), withAppCredential ? AppCredential : null);
+
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        Assert.Equal("bytes", (await file.DownloadAsync()).Text());
+
+        Assert.Equal(new Uri(DownloadUrl), Assert.Single(handler.Calls));
+    }
+
+    [Fact]
+    public async Task ListsAFileWithOnlyADownloadUrl_OnABotTurn()
+    {
+        TeamsAttachment attachment = AgenticAttachment(contentUrl: null, content: WithDownloadUrl());
+
+        Assert.Single(await new FilesAccessor(ActivityWith([attachment]), Log, Downloader, AppCredential).ListAsync());
     }
 
     [Theory]
     [InlineData("groupChat")]
     [InlineData("channel")]
-    public async Task SkipsAContentUrlOnlyAttachmentInGroupChatAndChannelOnAnAppTurn(string scope)
+    public async Task ListsADownloadUrlFileOutsidePersonal_ButThrowsTheScopeErrorWithoutARequest_OnABotTurn(string scope)
     {
-        // The platform delivers files outside `personal` only to an agentic user, so an app identity keeps the scope gate.
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], scope), Log, Downloader, AppCredential);
+        // Existing behavior: the `downloadUrl` route keeps its scope gate at download time. This pins a defensive path.
+        RecordingHandler handler = new();
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())], scope), Log, new FileDownloader(new HttpClient(handler)));
 
-        Assert.Empty(await accessor.ListAsync());
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        await Assert.ThrowsAsync<FileScopeNotSupportedException>(() => file.DownloadAsync());
+
+        Assert.Empty(handler.Calls);
     }
 
     [Fact]
-    public async Task SkipsAContentUrlOnlyAttachmentInAScopeItDoesNotRecognizeEvenOnAnAgenticUserTurn()
+    public async Task ReadsAPersonalFileFromItsDownloadUrl_NotThroughGraph_OnAnAgenticAppInstancesTurn()
     {
-        // A conversation type the SDK has not seen stays closed, whoever the actor is.
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment()], "meeting"), Log, Downloader, AgenticCredential);
+        // Only an agentic user reads through Graph. An agentic app instance gets no Graph credential, so its turn reads the `downloadUrl`, as a bot's turn does.
+        RecordingHandler handler = new();
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())]), Log, new FileDownloader(new HttpClient(handler)), credential: null);
 
-        Assert.Empty(await accessor.ListAsync());
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        Assert.Equal("bytes", (await file.DownloadAsync()).Text());
+
+        Assert.Equal(new Uri(DownloadUrl), Assert.Single(handler.Calls));
     }
 
     [Fact]
-    public async Task StillSurfacesADownloadUrlAttachmentOutsidePersonalScope()
+    public async Task StopsAsAnUnexpectedActivity_AndSendsNoRequest_WhenTheTurnIsntFromTeams()
     {
-        // The scope condition rides on the contentUrl branch only, so ListAsync() still surfaces a pre-authorized `downloadUrl` outside `personal`, and DownloadAsync() throws the scope error. The platform delivers no `downloadUrl` there today, so this pins a defensive path.
-        TeamsAttachment attachment = AgenticAttachment(content: new FileDownloadInfo
-        {
-            DownloadUrl = new Uri("https://download.example/r.pdf?tempauth=abc"),
-            FileType = "pdf",
-        });
+        RecordingHandler handler = new();
+        FileDownloadInfo content = new() { DownloadUrl = new Uri("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1"), FileType = "pdf" };
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: content)], channelId: "webchat"), Log, new FileDownloader(new HttpClient(handler)));
 
-        FilesAccessor accessor = new(ActivityWith([attachment], "groupChat"), Log, Downloader);
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(() => file.DownloadAsync());
 
-        Assert.Single(await accessor.ListAsync());
+        Assert.Equal(FileSharePointTokenReason.UnexpectedActivity, error.Reason);
+        Assert.Equal("cannot download file: unexpected activity: not from Teams", error.Message);
+        Assert.Empty(handler.Calls);
     }
+
+    // ==================== malformed attachments ====================
 
     [Fact]
     public async Task SkipsAnAttachmentWithNeitherUrl()
@@ -142,7 +227,7 @@ public class FilesAccessorAgenticTests
     public async Task DoesNotDropTheRestOfTheListWhenOneEntryIsUnusable()
     {
         FilesAccessor accessor = new(
-            ActivityWith([AgenticAttachment(contentUrl: null), AgenticAttachment()]),
+            ActivityWith([AgenticAttachment(contentUrl: null), AgenticAttachment(content: WithDownloadUrl())]),
             Log,
             Downloader);
 
@@ -173,8 +258,7 @@ public class FilesAccessorAgenticTests
     [Fact]
     public async Task KeepsThePreauthRouteWhenAMetadataFieldIsWrongTyped()
     {
-        // `uniqueId` and `fileType` are metadata. Rejecting the whole `content` over one of them drops the `downloadUrl` beside it, and the file then routes through Graph and fails on a bot holding no Graph credential, reporting a consent problem for what is really bad data.
-        // Asserted in a group chat on a turn with no credential, where the Graph route is closed, so a file surfaced here can only have reached the list on its `downloadUrl`.
+        // No credential, so the file can only be listed through its `downloadUrl`.
         TeamsAttachment attachment = RawContentAttachment(
             new { downloadUrl = "https://download.example/tempauth=abc", uniqueId = 42, fileType = 7 });
 
@@ -204,7 +288,7 @@ public class FilesAccessorAgenticTests
     [Fact]
     public async Task DoesNotOpenTheGraphRouteWhenTheDownloadUrlIsWrongTyped()
     {
-        // A declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route applies in any scope. Falling to Graph here would resolve a payload already judged malformed, and would do it on whichever identity the turn happens to carry.
+        // A `downloadUrl` the SDK could not use leaves a bot's turn nothing to read, so the file is not listed in any scope.
         TeamsAttachment attachment = RawContentAttachment(
             new { downloadUrl = 42, uniqueId = "odsp-unique-id", fileType = "pdf" });
 
@@ -222,12 +306,4 @@ public class FilesAccessorAgenticTests
 
         Assert.Empty(await accessor.ListAsync());
     }
-
-    [Fact]
-    public async Task OpensTheGraphRouteForContentThatDeclaresNoDownloadUrl()
-    {
-        // The agentic shape itself, which is the one case the route exists for.
-        Assert.Single(await new FilesAccessor(ActivityWith([AgenticAttachment()]), Log, Downloader).ListAsync());
-    }
-
 }
