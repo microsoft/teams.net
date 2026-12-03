@@ -218,6 +218,24 @@ namespace Microsoft.Teams.Core.Hosting
         }
 
         /// <summary>
+        /// Returns the signing keys of the authority's current configuration. The configuration manager caches the configuration,
+        /// refreshes it after its <c>AutomaticRefreshInterval</c>, and retries a failed first load on the next call, so it must
+        /// be asked on every validation. When the token's key is not among the keys, a refresh is requested: the manager reloads
+        /// the keys in the background, at most once per <c>RefreshInterval</c>, and later validations get the new key.
+        /// </summary>
+        internal static ICollection<SecurityKey> ResolveSigningKeys(IConfigurationManager<OpenIdConnectConfiguration> manager, string? kid)
+        {
+            // Completes synchronously while the configuration is cached; blocks only on a load.
+            OpenIdConnectConfiguration config = manager.GetConfigurationAsync(CancellationToken.None).ConfigureAwait(false).GetAwaiter().GetResult();
+            if (!string.IsNullOrEmpty(kid) && !config.SigningKeys.Any(key => string.Equals(key.KeyId, kid, StringComparison.Ordinal)))
+            {
+                manager.RequestRefresh();
+            }
+
+            return config.SigningKeys;
+        }
+
+        /// <summary>
         /// Returns the client app that requested an Entra token when it is not <see cref="Agent365PlatformAppId"/>, or <see langword="null"/> when it is allowed or the token is a Bot Framework token.
         /// Entra v2 tokens carry the caller in <c>azp</c> and v1 tokens carry it in <c>appid</c>.
         /// <c>appid</c> is only consulted when <c>azp</c> is absent, so a present but invalid <c>azp</c> is rejected.
@@ -369,13 +387,9 @@ namespace Microsoft.Teams.Core.Hosting
             ILogger? logger)
         {
 
-            // One ConfigurationManager per OIDC authority, shared safely across all requests.
+            // One ConfigurationManager per OIDC authority, shared safely across all requests. It caches and refreshes the
+            // configuration itself, so it is asked on every validation (see ResolveSigningKeys).
             ConcurrentDictionary<string, ConfigurationManager<OpenIdConnectConfiguration>> configManagerCache = new(StringComparer.OrdinalIgnoreCase);
-
-            // Cache resolved configurations to avoid blocking async calls on every token validation.
-            // ConfigurationManager handles background refresh internally; we cache the Task so that
-            // only the first call per authority actually blocks.
-            ConcurrentDictionary<string, Task<OpenIdConnectConfiguration>> configCache = new(StringComparer.OrdinalIgnoreCase);
 
             builder.AddJwtBearer(schemeName, jwtOptions =>
             {
@@ -389,7 +403,7 @@ namespace Microsoft.Teams.Core.Hosting
                     ValidateAudience = true,
                     ValidAudiences = [audience, $"api://{audience}", $"api://botid-{audience}"],
                     IssuerValidator = (issuer, token, _) => ValidateTeamsIssuer(issuer, token, tenantId, entraInstance, botTokenIssuer),
-                    IssuerSigningKeyResolver = (_, securityToken, _, _) =>
+                    IssuerSigningKeyResolver = (_, securityToken, kid, _) =>
                     {
                         (string? iss, string? tid) = GetTokenClaims(securityToken);
                         if (iss is null) return [];
@@ -402,16 +416,9 @@ namespace Microsoft.Teams.Core.Hosting
                             new ConfigurationManager<OpenIdConnectConfiguration>(
                                 a,
                                 new OpenIdConnectConfigurationRetriever(),
-                                new HttpDocumentRetriever { RequireHttps = jwtOptions.RequireHttpsMetadata }));
+                                CreateDocumentRetriever(jwtOptions)));
 
-                        // Cache the Task so only the first call per authority blocks;
-                        // subsequent calls return the already-completed task synchronously.
-                        // ConfigurationManager handles background refresh of stale configs internally.
-                        Task<OpenIdConnectConfiguration> configTask = configCache.GetOrAdd(authority,
-                            _ => manager.GetConfigurationAsync(CancellationToken.None));
-
-                        OpenIdConnectConfiguration config = configTask.ConfigureAwait(false).GetAwaiter().GetResult();
-                        return config.SigningKeys;
+                        return ResolveSigningKeys(manager, kid);
                     }
                 };
                 jwtOptions.TokenValidationParameters.EnableAadSigningKeyIssuerValidation();
@@ -486,6 +493,13 @@ namespace Microsoft.Teams.Core.Hosting
             });
             return builder;
         }
+
+        // Uses JwtBearerOptions.Backchannel when the app sets one (e.g. for a proxy); JwtBearer itself only creates it for an
+        // Authority or MetadataAddress, which this scheme does not set.
+        private static HttpDocumentRetriever CreateDocumentRetriever(JwtBearerOptions jwtOptions) =>
+            jwtOptions.Backchannel is { } backchannel
+                ? new HttpDocumentRetriever(backchannel) { RequireHttps = jwtOptions.RequireHttpsMetadata }
+                : new HttpDocumentRetriever { RequireHttps = jwtOptions.RequireHttpsMetadata };
 
         private static AuthenticationBuilder AddBypassAuthentication(this AuthenticationBuilder builder, string schemeName, ILogger? logger = null)
         {

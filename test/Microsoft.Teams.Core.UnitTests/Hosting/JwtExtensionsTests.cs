@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Http;
@@ -10,8 +12,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Teams.Core.Hosting;
+using Moq;
 
 namespace Microsoft.Teams.Core.UnitTests.Hosting;
 
@@ -510,5 +515,182 @@ public class JwtExtensionsTests
     public void Agent365PlatformAppId_HasExpectedValue()
     {
         Assert.Equal("5a807f24-c9de-44ee-a3a7-329e88a00ffc", JwtExtensions.Agent365PlatformAppId);
+    }
+
+    [Fact]
+    public async Task SigningKeyResolver_ReturnsKeyPublishedAfterTheFirstLoad()
+    {
+        BotFrameworkKeyEndpoint keyEndpoint = new();
+        keyEndpoint.Publish("key-1");
+        using ServiceProvider provider = BuildBotWithKeyEndpoint(keyEndpoint);
+        IssuerSigningKeyResolver resolver = GetSigningKeyResolver(provider);
+        Assert.Contains(ResolveBotFrameworkKeys(resolver, "key-1"), key => key.KeyId == "key-1");
+
+        keyEndpoint.Publish("key-2");
+
+        IEnumerable<SecurityKey> keys = await ResolveUntilKeyIsFoundAsync(resolver, "key-2");
+        Assert.Contains(keys, key => key.KeyId == "key-2");
+        Assert.Equal(2, keyEndpoint.KeyRequestCount);
+    }
+
+    [Fact]
+    public void SigningKeyResolver_RecoversAfterAFailedFirstLoad()
+    {
+        BotFrameworkKeyEndpoint keyEndpoint = new();
+        keyEndpoint.Publish("key-1");
+        keyEndpoint.FailNextRequests = 1;
+        using ServiceProvider provider = BuildBotWithKeyEndpoint(keyEndpoint);
+        IssuerSigningKeyResolver resolver = GetSigningKeyResolver(provider);
+        Assert.ThrowsAny<InvalidOperationException>(() => ResolveBotFrameworkKeys(resolver, "key-1"));
+
+        IEnumerable<SecurityKey> keys = ResolveBotFrameworkKeys(resolver, "key-1");
+
+        Assert.Contains(keys, key => key.KeyId == "key-1");
+    }
+
+    [Fact]
+    public void ResolveSigningKeys_RequestsRefresh_WhenTheKeyIsUnknown()
+    {
+        Mock<IConfigurationManager<OpenIdConnectConfiguration>> manager = CreateConfigurationManager("key-1");
+
+        ICollection<SecurityKey> keys = JwtExtensions.ResolveSigningKeys(manager.Object, "key-2");
+
+        Assert.Contains(keys, key => key.KeyId == "key-1");
+        manager.Verify(m => m.RequestRefresh(), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("key-1")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void ResolveSigningKeys_DoesNotRequestRefresh_WhenTheKeyIsKnownOrMissing(string? kid)
+    {
+        Mock<IConfigurationManager<OpenIdConnectConfiguration>> manager = CreateConfigurationManager("key-1");
+
+        ICollection<SecurityKey> keys = JwtExtensions.ResolveSigningKeys(manager.Object, kid);
+
+        Assert.Contains(keys, key => key.KeyId == "key-1");
+        manager.Verify(m => m.RequestRefresh(), Times.Never);
+    }
+
+    private const string BotFrameworkIssuer = "https://api.botframework.com";
+
+    private static Mock<IConfigurationManager<OpenIdConnectConfiguration>> CreateConfigurationManager(string keyId)
+    {
+        OpenIdConnectConfiguration config = new();
+        config.SigningKeys.Add(CreateRsaKey(keyId));
+        Mock<IConfigurationManager<OpenIdConnectConfiguration>> manager = new();
+        manager.Setup(m => m.GetConfigurationAsync(It.IsAny<CancellationToken>())).ReturnsAsync(config);
+        return manager;
+    }
+
+    private static RsaSecurityKey CreateRsaKey(string keyId) => new(RSA.Create(2048)) { KeyId = keyId };
+
+    private static ServiceProvider BuildBotWithKeyEndpoint(BotFrameworkKeyEndpoint keyEndpoint)
+    {
+        ServiceCollection services = new();
+        services.AddLogging();
+        services.AddBotAuthentication(ClientId, Tenant);
+        // Sends the metadata and key requests to the in-memory endpoint instead of login.botframework.com.
+        services.PostConfigure<JwtBearerOptions>(BotConfig.DefaultSectionName, options => options.Backchannel = new HttpClient(keyEndpoint));
+        return services.BuildServiceProvider();
+    }
+
+    private static IssuerSigningKeyResolver GetSigningKeyResolver(ServiceProvider provider) =>
+        provider.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(BotConfig.DefaultSectionName)
+            .TokenValidationParameters.IssuerSigningKeyResolver;
+
+    private static IEnumerable<SecurityKey> ResolveBotFrameworkKeys(IssuerSigningKeyResolver resolver, string kid)
+    {
+        string token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor { Issuer = BotFrameworkIssuer });
+        return resolver(token, new JsonWebToken(token), kid, new TokenValidationParameters());
+    }
+
+    // The unknown key starts a background reload; validations after it completes see the new key.
+    private static async Task<IEnumerable<SecurityKey>> ResolveUntilKeyIsFoundAsync(IssuerSigningKeyResolver resolver, string kid)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        IEnumerable<SecurityKey> keys = ResolveBotFrameworkKeys(resolver, kid);
+        while (!keys.Any(key => key.KeyId == kid) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+            keys = ResolveBotFrameworkKeys(resolver, kid);
+        }
+
+        return keys;
+    }
+
+    /// <summary>
+    /// Serves the Bot Framework OpenID metadata and key list from memory.
+    /// </summary>
+    private sealed class BotFrameworkKeyEndpoint : HttpMessageHandler
+    {
+        private const string KeysUrl = "https://login.botframework.com/v1/.well-known/keys";
+        private readonly List<RsaSecurityKey> _keys = [];
+        private int _keyRequestCount;
+
+        public int FailNextRequests { get; set; }
+
+        public int KeyRequestCount => Volatile.Read(ref _keyRequestCount);
+
+        public void Publish(string keyId)
+        {
+            lock (_keys)
+            {
+                _keys.Add(CreateRsaKey(keyId));
+            }
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (FailNextRequests > 0)
+            {
+                FailNextRequests--;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            }
+
+            string json;
+            if (request.RequestUri!.AbsoluteUri == KeysUrl)
+            {
+                Interlocked.Increment(ref _keyRequestCount);
+                json = CreateKeySet();
+            }
+            else
+            {
+                json = JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["issuer"] = BotFrameworkIssuer,
+                    ["jwks_uri"] = KeysUrl,
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+            });
+        }
+
+        private string CreateKeySet()
+        {
+            lock (_keys)
+            {
+                return JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["keys"] = _keys.Select(key =>
+                    {
+                        RSAParameters parameters = key.Rsa.ExportParameters(includePrivateParameters: false);
+                        return new Dictionary<string, string>
+                        {
+                            ["kty"] = "RSA",
+                            ["use"] = "sig",
+                            ["kid"] = key.KeyId,
+                            ["n"] = Base64UrlEncoder.Encode(parameters.Modulus),
+                            ["e"] = Base64UrlEncoder.Encode(parameters.Exponent),
+                        };
+                    }).ToArray(),
+                });
+            }
+        }
     }
 }
