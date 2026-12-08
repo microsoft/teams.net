@@ -223,8 +223,9 @@ namespace Microsoft.Teams.Core.Hosting
         }
 
         private static bool IsEntraIssuerForTenant(string iss, string tid, string entraInstance) =>
-            // Guid parsing trims whitespace, so the length check keeps the tid an exact 36-character GUID.
-            tid.Length == 36 && Guid.TryParseExact(tid, "D", out _) &&
+            // Guid parsing tolerates whitespace and "+"/"0x" in segments, so require the tid to round-trip exactly.
+            Guid.TryParseExact(tid, "D", out Guid parsed) &&
+            string.Equals(parsed.ToString("D"), tid, StringComparison.OrdinalIgnoreCase) &&
             (iss == $"{entraInstance}{tid}/v2.0" || iss == $"https://sts.windows.net/{tid}/");
 
         /// <summary>
