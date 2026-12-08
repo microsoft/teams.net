@@ -1007,7 +1007,7 @@ public class ContextReplyChainPlacementTests
     }
 
     [Fact]
-    public async Task CreateFromContext_InboundInsideReplyChain_OnlyTheFirstChunkUsesTheChain()
+    public async Task CreateFromContext_InboundInsideReplyChain_TheChunkAndFinalUseTheSameChain()
     {
         Harness harness = CreateHarness();
         Context<MessageActivity> context = harness.ContextFor(InboundInThread());
@@ -1016,11 +1016,12 @@ public class ContextReplyChainPlacementTests
         await writer.AppendResponseAsync("hello");
         await writer.FinalizeResponseAsync();
 
-        Assert.Equal(1, harness.Reply.Calls);
-        Assert.Equal(1, harness.Send.Calls);
-        Assert.Equal(OpaqueConversationId, harness.Send.ConversationId);
-        Assert.Contains("\"streamType\": \"final\"", harness.Send.Activity!.ToJson(), StringComparison.Ordinal);
-        Assert.Contains("\"streamId\": \"reply-id\"", harness.Send.Activity!.ToJson(), StringComparison.Ordinal);
+        Assert.Equal(2, harness.Reply.Calls);
+        Assert.Equal(0, harness.Send.Calls);
+        Assert.Equal(ChatId, harness.Reply.ConversationId);
+        Assert.Equal("root-1", harness.Reply.ActivityId);
+        Assert.Contains("\"streamType\": \"final\"", harness.Reply.Activity!.ToJson(), StringComparison.Ordinal);
+        Assert.Contains("\"streamId\": \"reply-id\"", harness.Reply.Activity!.ToJson(), StringComparison.Ordinal);
     }
 
     [Fact]

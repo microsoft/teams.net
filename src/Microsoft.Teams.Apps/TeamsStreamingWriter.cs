@@ -66,8 +66,7 @@ namespace Microsoft.Teams.Apps;
 /// HTTP 409 with error code PlanConflict throws <see cref="PlanConflictException"/> without retry;
 /// a rejected Plan completion also retires the failed cycle.
 ///
-/// When the writer is created from a context whose inbound activity is placed in a reply chain (thread),
-/// the first chunk of each streamed message is posted into that reply chain, so the stream starts in the thread.
+/// When the writer is created from a context whose inbound activity is placed in a reply chain (thread), every chat stream request, or the first channel stream request, is posted into that reply chain.
 /// All requests use the bot app ID and agentic identity derived from the inbound activity's recipient.
 /// </remarks>
 public sealed class TeamsStreamingWriter
@@ -288,7 +287,7 @@ public sealed class TeamsStreamingWriter
 
         try
         {
-            if (_streamId is null)
+            if (_streamId is null || _replyChain is { InChannel: false })
             {
                 await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
@@ -323,13 +322,13 @@ public sealed class TeamsStreamingWriter
     /// <summary>
     /// Sends a streaming chunk, recording a service timeout for finalization.
     /// Other errors propagate.
-    /// The first chunk of a streamed message goes through the reply chain (thread) when the writer has a placement.
+    /// Every chat stream request, or the first channel stream request, goes through the reply chain (thread) when the writer has a placement.
     /// </summary>
     private async Task<SendActivityResponse?> TrySendChunkAsync(TeamsActivityInput activity, CancellationToken cancellationToken)
     {
         try
         {
-            if (_streamId is null)
+            if (_streamId is null || _replyChain is { InChannel: false })
             {
                 return await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
