@@ -174,8 +174,8 @@ public class JwtExtensionsTests
 
     [Theory]
     [InlineData("tenant-id")]
-    [InlineData(Tenant + "/v2.0/.well-known/openid-configuration?appid=attacker#")]
-    [InlineData(Tenant + "/discovery/v2.0/keys?appid=attacker&")]
+    [InlineData(Tenant + "/v2.0/.well-known/openid-configuration?appid=other-app#")]
+    [InlineData(Tenant + "/discovery/v2.0/keys?appid=other-app&")]
     [InlineData("../" + Tenant)]
     [InlineData(Tenant + "\n")]
     [InlineData("{" + Tenant + "}")]
