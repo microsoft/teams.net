@@ -228,7 +228,7 @@ public class JwtExtensionsTests
     }
 
     [Fact]
-    public void ResolveSigningAuthority_FallsBackToBotFrameworkTenant_WhenTidMissing()
+    public void ResolveSigningAuthority_ReturnsEmpty_WhenEntraTidMissing()
     {
         string authority = JwtExtensions.ResolveSigningAuthority(
             iss: $"https://login.microsoftonline.com/{Tenant}/v2.0",
@@ -237,7 +237,7 @@ public class JwtExtensionsTests
             botOidcUrl: "https://login.botframework.com/v1/.well-known/openid-configuration",
             entraInstance: "https://login.microsoftonline.com/");
 
-        Assert.Equal("https://login.microsoftonline.com/botframework.com/v2.0/.well-known/openid-configuration", authority);
+        Assert.Empty(authority);
     }
 
     [Fact]
