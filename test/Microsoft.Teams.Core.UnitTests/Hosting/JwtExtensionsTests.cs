@@ -179,6 +179,9 @@ public class JwtExtensionsTests
     [InlineData("../" + Tenant)]
     [InlineData(Tenant + "\n")]
     [InlineData("{" + Tenant + "}")]
+    [InlineData("0x000000-0000-0000-0000-000000000001")]
+    [InlineData("00000000-+000-0000-0000-000000000001")]
+    [InlineData("00000000-0000-0000-0000-+00000000001")]
     public void ResolveSigningAuthority_ReturnsEmpty_WhenEntraTidIsNotTenantGuid(string tid)
     {
         string authority = JwtExtensions.ResolveSigningAuthority(
