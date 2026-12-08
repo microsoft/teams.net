@@ -208,14 +208,25 @@ namespace Microsoft.Teams.Core.Hosting
         /// issuer claim. Tokens issued by the configured Bot Framework issuer (e.g. the public
         /// "https://api.botframework.com" or a sovereign equivalent like "https://api.botframework.us")
         /// resolve to the configured Bot OIDC URL; all others fall through to the Entra tenant authority.
+        /// Returns <see cref="string.Empty"/> when no keys should be fetched: the issuer is missing, or the
+        /// token's <c>tid</c> is missing or is not a tenant GUID whose issuer exactly matches the token's issuer.
         /// </summary>
         internal static string ResolveSigningAuthority(string? iss, string? tid, string botTokenIssuer, string botOidcUrl, string entraInstance)
         {
             if (iss is null) return string.Empty;
-            return iss.Equals(botTokenIssuer, StringComparison.OrdinalIgnoreCase)
-                ? botOidcUrl
-                : $"{entraInstance}{tid ?? "botframework.com"}/v2.0/.well-known/openid-configuration";
+            if (iss.Equals(botTokenIssuer, StringComparison.OrdinalIgnoreCase)) return botOidcUrl;
+
+            // tid is unverified here and selects the signing keys, so it must not be able to alter the metadata URL.
+            if (tid is null || !IsEntraIssuerForTenant(iss, tid, entraInstance)) return string.Empty;
+
+            return $"{entraInstance}{Uri.EscapeDataString(tid)}/v2.0/.well-known/openid-configuration";
         }
+
+        private static bool IsEntraIssuerForTenant(string iss, string tid, string entraInstance) =>
+            // Guid parsing tolerates whitespace and "+"/"0x" in segments, so require the tid to round-trip exactly.
+            Guid.TryParseExact(tid, "D", out Guid parsed) &&
+            string.Equals(parsed.ToString("D"), tid, StringComparison.OrdinalIgnoreCase) &&
+            (iss == $"{entraInstance}{tid}/v2.0" || iss == $"https://sts.windows.net/{tid}/");
 
         /// <summary>
         /// Returns the client app that requested an Entra token when it is not <see cref="Agent365PlatformAppId"/>, or <see langword="null"/> when it is allowed or the token is a Bot Framework token.
@@ -395,6 +406,7 @@ namespace Microsoft.Teams.Core.Hosting
                         if (iss is null) return [];
 
                         string authority = ResolveSigningAuthority(iss, tid, botTokenIssuer, botOidcUrl, entraInstance);
+                        if (authority.Length == 0) return [];
 
                         logger?.ResolvingSigningKeys(authority, iss);
 
