@@ -172,6 +172,74 @@ public class JwtExtensionsTests
         Assert.Equal($"https://login.microsoftonline.us/{Tenant}/v2.0/.well-known/openid-configuration", authority);
     }
 
+    [Theory]
+    [InlineData("tenant-id")]
+    [InlineData(Tenant + "/v2.0/.well-known/openid-configuration?appid=other-app#")]
+    [InlineData(Tenant + "/discovery/v2.0/keys?appid=other-app&")]
+    [InlineData("../" + Tenant)]
+    [InlineData(Tenant + "\n")]
+    [InlineData("{" + Tenant + "}")]
+    [InlineData("0x000000-0000-0000-0000-000000000001")]
+    [InlineData("00000000-+000-0000-0000-000000000001")]
+    [InlineData("00000000-0000-0000-0000-+00000000001")]
+    public void ResolveSigningAuthority_ReturnsEmpty_WhenEntraTidIsNotTenantGuid(string tid)
+    {
+        string authority = JwtExtensions.ResolveSigningAuthority(
+            iss: $"https://login.microsoftonline.com/{tid}/v2.0",
+            tid: tid,
+            botTokenIssuer: "https://api.botframework.com",
+            botOidcUrl: "https://login.botframework.com/v1/.well-known/openid-configuration",
+            entraInstance: "https://login.microsoftonline.com/");
+
+        Assert.Equal(string.Empty, authority);
+    }
+
+    [Theory]
+    [InlineData("https://login.microsoftonline.com/00000000-0000-0000-0000-000000000099/v2.0")]
+    [InlineData($"https://login.microsoftonline.com/{Tenant}/v2.0/extra")]
+    [InlineData($"https://sts.windows.net/{Tenant}")]
+    [InlineData($"https://login.microsoftonline.us/{Tenant}/v2.0")]
+    public void ResolveSigningAuthority_ReturnsEmpty_WhenEntraIssuerDoesNotMatchTid(string iss)
+    {
+        string authority = JwtExtensions.ResolveSigningAuthority(
+            iss: iss,
+            tid: Tenant,
+            botTokenIssuer: "https://api.botframework.com",
+            botOidcUrl: "https://login.botframework.com/v1/.well-known/openid-configuration",
+            entraInstance: "https://login.microsoftonline.com/");
+
+        Assert.Equal(string.Empty, authority);
+    }
+
+    [Theory]
+    [InlineData("https://login.microsoftonline.com/{0}/v2.0")]
+    [InlineData("https://sts.windows.net/{0}/")]
+    public void ResolveSigningAuthority_AcceptsUppercaseTenantGuid(string issuerTemplate)
+    {
+        string tid = Tenant.ToUpperInvariant().Replace('0', 'A');
+        string authority = JwtExtensions.ResolveSigningAuthority(
+            iss: string.Format(System.Globalization.CultureInfo.InvariantCulture, issuerTemplate, tid),
+            tid: tid,
+            botTokenIssuer: "https://api.botframework.com",
+            botOidcUrl: "https://login.botframework.com/v1/.well-known/openid-configuration",
+            entraInstance: "https://login.microsoftonline.com/");
+
+        Assert.Equal($"https://login.microsoftonline.com/{tid}/v2.0/.well-known/openid-configuration", authority);
+    }
+
+    [Fact]
+    public void ResolveSigningAuthority_ReturnsEmpty_WhenEntraTidMissing()
+    {
+        string authority = JwtExtensions.ResolveSigningAuthority(
+            iss: $"https://login.microsoftonline.com/{Tenant}/v2.0",
+            tid: null,
+            botTokenIssuer: "https://api.botframework.com",
+            botOidcUrl: "https://login.botframework.com/v1/.well-known/openid-configuration",
+            entraInstance: "https://login.microsoftonline.com/");
+
+        Assert.Empty(authority);
+    }
+
     [Fact]
     public void ResolveSigningAuthority_ReturnsEmpty_WhenIssuerNull()
     {
