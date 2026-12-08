@@ -209,7 +209,7 @@ namespace Microsoft.Teams.Core.Hosting
         /// "https://api.botframework.com" or a sovereign equivalent like "https://api.botframework.us")
         /// resolve to the configured Bot OIDC URL; all others fall through to the Entra tenant authority.
         /// Returns <see cref="string.Empty"/> when no keys should be fetched: the issuer is missing, or the
-        /// token's <c>tid</c> is not a tenant GUID whose issuer exactly matches the token's issuer.
+        /// token's <c>tid</c> is missing or is not a tenant GUID whose issuer exactly matches the token's issuer.
         /// </summary>
         internal static string ResolveSigningAuthority(string? iss, string? tid, string botTokenIssuer, string botOidcUrl, string entraInstance)
         {
@@ -217,9 +217,9 @@ namespace Microsoft.Teams.Core.Hosting
             if (iss.Equals(botTokenIssuer, StringComparison.OrdinalIgnoreCase)) return botOidcUrl;
 
             // tid is unverified here and selects the signing keys, so it must not be able to alter the metadata URL.
-            if (tid is not null && !IsEntraIssuerForTenant(iss, tid, entraInstance)) return string.Empty;
+            if (tid is null || !IsEntraIssuerForTenant(iss, tid, entraInstance)) return string.Empty;
 
-            return $"{entraInstance}{Uri.EscapeDataString(tid ?? "botframework.com")}/v2.0/.well-known/openid-configuration";
+            return $"{entraInstance}{Uri.EscapeDataString(tid)}/v2.0/.well-known/openid-configuration";
         }
 
         private static bool IsEntraIssuerForTenant(string iss, string tid, string entraInstance) =>
