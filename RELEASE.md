@@ -27,9 +27,7 @@ This document describes how to release packages for the Teams SDK for .NET. It a
 
 5. Trigger the `Teams.NET-ESRP` pipeline from `releases/core` with `publishType=Public`.
 
-6. Approve the push to nuget.org
-
-7. Bump the root `version.json` on `main` for the next release cycle and commit the change.
+6. Bump the root `version.json` on `main` for the next release cycle and commit the change.
 
 ## Hotfixes
 
@@ -102,18 +100,9 @@ The publish pipeline (`Teams.NET-ESRP` / `publish.yaml`) is manually triggered.
 2. Click **Run pipeline**
 3. Select the `releases/core` branch to build from
 4. Choose **Publish Type**:
-   - **Internal** — publishes unsigned packages to the `TeamsSDKPreviews` ADO feed. No approval required.
-   - **Public** — signs (Authenticode + NuGet) and publishes packages to nuget.org. Requires approval.
+   - **Internal** — publishes unsigned packages to the `TeamsSDKPreviews` ADO feed.
+   - **Public** — signs (Authenticode + NuGet) and publishes packages to nuget.org.
 5. Stages: Build → Test → Sign (Public only) → Pack → Publish
-
-## Approvers
-
-The `teams-net-publish` ADO pipeline environment controls who can approve public releases. To modify approvers:
-
-1. Go to **Pipelines > Environments** in ADO
-2. Select **teams-net-publish**
-3. Click **Approvals and checks**
-4. Add/remove approvers as needed
 
 ## Appendix: Pipeline Reference
 
