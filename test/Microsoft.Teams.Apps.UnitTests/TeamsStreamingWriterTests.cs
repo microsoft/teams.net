@@ -75,6 +75,15 @@ public class TeamsStreamingWriterTests
         return (writer, handler);
     }
 
+    private static Context<TeamsActivity> CreateContext(HttpClient http, TeamsActivity activity, ReplyMode replyMode)
+    {
+        ConversationClient client = new(http, NullLogger<ConversationClient>.Instance);
+        UserTokenClient token = new(http, new ConfigurationBuilder().Build(), NullLogger<UserTokenClient>.Instance);
+        TeamsBotApplication app = new(new ApiClient(http, client, token), new HttpContextAccessor(),
+            NullLogger<TeamsBotApplication>.Instance, new TeamsBotApplicationOptions { AppId = "test-app-id", ReplyMode = replyMode });
+        return new Context<TeamsActivity>(app, activity);
+    }
+
     private static readonly ReplyChainPlacement Placement = new("19:chat@thread.v2", "root-1");
     private const string ReplyChainUrlPart = "/v3/conversations/19%3Achat%40thread.v2/replyChains/root-1";
     private const string ConversationUrlPart = "/v3/conversations/conv-123/activities";
@@ -89,10 +98,6 @@ public class TeamsStreamingWriterTests
     {
         FakeHttpMessageHandler handler = new();
         using HttpClient http = new(handler);
-        ConversationClient client = new(http, NullLogger<ConversationClient>.Instance);
-        UserTokenClient token = new(http, new ConfigurationBuilder().Build(), NullLogger<UserTokenClient>.Instance);
-        TeamsBotApplication app = new(new ApiClient(http, client, token), new HttpContextAccessor(),
-            NullLogger<TeamsBotApplication>.Instance, new TeamsBotApplicationOptions { AppId = "test-app-id", ReplyMode = ReplyMode.Quote });
         TeamsActivity activity = CreateIdentityReferenceActivity(agentic: true);
         activity.Id = "100";
         activity.Conversation!.ConversationType = new ConversationType(scope);
@@ -102,7 +107,7 @@ public class TeamsStreamingWriterTests
             Channel = new TeamsChannel { Id = "19:chan@thread.tacv2" },
             ReplyChain = new ReplyChainInfo("100")
         };
-        Context<TeamsActivity> context = new(app, activity);
+        Context<TeamsActivity> context = CreateContext(http, activity, ReplyMode.Quote);
         Plan standalone = Plan.CreateFromContext(context);
         TeamsStreamingWriter threaded = TeamsStreamingWriter.CreateFromContext(context);
         TeamsStreamingWriter matched = TeamsStreamingWriter.CreateFromContext(context, new() { Placement = StreamPlacement.MatchLevel });
@@ -195,15 +200,11 @@ public class TeamsStreamingWriterTests
                 : null
         };
         using HttpClient http = new(handler);
-        ConversationClient client = new(http, NullLogger<ConversationClient>.Instance);
-        UserTokenClient token = new(http, new ConfigurationBuilder().Build(), NullLogger<UserTokenClient>.Instance);
-        TeamsBotApplication app = new(new ApiClient(http, client, token), new HttpContextAccessor(),
-            NullLogger<TeamsBotApplication>.Instance, new TeamsBotApplicationOptions { AppId = "test-app-id", ReplyMode = replyMode });
         TeamsActivity activity = CreateReferenceActivity();
         activity.Id = "100";
         activity.Conversation!.ConversationType = new ConversationType(scope);
         activity.ChannelData = new TeamsChannelData { Chat = new ChatInfo("19:chat@thread.v2", null), ReplyChain = new ReplyChainInfo("100") };
-        TeamsStreamingWriter writer = TeamsStreamingWriter.CreateFromContext(new Context<TeamsActivity>(app, activity));
+        TeamsStreamingWriter writer = TeamsStreamingWriter.CreateFromContext(CreateContext(http, activity, replyMode));
 
         HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => writer.AppendResponseAsync("Answer"));
 

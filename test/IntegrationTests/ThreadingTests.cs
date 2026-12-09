@@ -2,9 +2,11 @@
 // Licensed under the MIT License.
 
 using System.Net;
+using System.Text.Json.Nodes;
 
 using Microsoft.Teams.Apps;
 using Microsoft.Teams.Apps.Schema;
+using Microsoft.Teams.Apps.Schema.Entities;
 using Microsoft.Teams.Core;
 using Microsoft.Teams.Core.Http;
 using Microsoft.Teams.Core.Schema;
@@ -23,6 +25,8 @@ namespace IntegrationTests;
 /// The service returns a distinct, editable activity whether or not the reply lands in the chain, so these tests do not observe reply-chain membership.
 /// A bot has no operation that reads a conversation back, so membership is observable only in the Teams client.
 /// What the service does enforce is checked directly: it rejects a conversation id that carries a suffix and a root that is itself a reply.
+/// Streaming cases exercise complete service request sequences with SDK-built payloads, not the writer's factory or route selection.
+/// Their post-final edit verifies addressability and replaces the final content, so its edited rendering is not final-card placement evidence.
 /// Run them with the canary service url, because the route is not deployed on every ring.
 /// With an agentic user configured, every test runs as that user, so the user must be a member of the test channel's team as well as in a personal chat with the test user.
 /// </remarks>
@@ -113,6 +117,12 @@ public class ThreadingTests : IClassFixture<IntegrationTestFixture>
             return _f.PersonalConversationId!;
         }
 
+        if (scope == "group")
+        {
+            Skip.If(string.IsNullOrWhiteSpace(_f.GroupConversationId), "TEST_GROUPCONVERSATIONID is not set");
+            return _f.GroupConversationId!;
+        }
+
         return _f.ChannelId;
     }
 
@@ -124,6 +134,87 @@ public class ThreadingTests : IClassFixture<IntegrationTestFixture>
             Message($"[Threading] {label} at `{DateTime.UtcNow:s}`"),
             _f.ServiceUrl,
             requestContext: Context));
+    }
+
+    [SkippableTheory(Timeout = 45000)]
+    [Trait("Category", "Threading")]
+    [InlineData("personal", true, true)]
+    [InlineData("personal", false, true)]
+    [InlineData("group", true, true)]
+    [InlineData("group", false, true)]
+    [InlineData("channel", true, true)]
+    [InlineData("personal", false, false)]
+    public async Task StreamSequence_RetainsServerIdThroughFinalCard(string scope, bool informativeFirst, bool placed)
+    {
+        string conversationId = ConversationFor(scope);
+        string label = $"IT-net-{scope}-{(placed ? "reply-chain" : "activities")}-{(informativeFirst ? "informative-first" : "content-first")}";
+        string rootId = await CreateRootAsync(conversationId, label);
+
+        string activityConversationId = scope == "channel" ? $"{conversationId};messageid={rootId}" : conversationId;
+        int sequence = 1;
+        StreamingActivityInput first = StreamingActivityInput.CreateBuilder()
+            .WithText($"[Threading] {label}: {(informativeFirst ? "Preparing an answer." : "Answer ")}")
+            .WithStreamInfo(informativeFirst ? StreamTypes.Informative : StreamTypes.Streaming, streamSequence: sequence)
+            .Build();
+        first.ReplyToId = rootId;
+        SendActivityResponse? started = await SendAsync(first, firstRequest: true);
+        Assert.False(string.IsNullOrWhiteSpace(started?.Id));
+        string streamId = started!.Id!;
+        Assert.NotEqual(rootId, streamId);
+        _output.WriteLine($"{label}: root {rootId}, stream {streamId}");
+
+        foreach (string text in new[] { "Answer part 1.", "Answer part 1. Part 2." })
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            StreamingActivityInput chunk = StreamingActivityInput.CreateBuilder()
+                .WithText($"[Threading] {label}: {text}")
+                .WithStreamInfo(StreamTypes.Streaming, streamId, ++sequence)
+                .Build();
+            chunk.ReplyToId = rootId;
+            SendActivityResponse? acknowledgement = await SendAsync(chunk, firstRequest: false);
+            _output.WriteLine($"{label}: sequence {sequence}, retained stream {streamId}, response id {acknowledgement?.Id ?? "(empty)"}");
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        MessageActivityInput final = new MessageActivityInput()
+            .WithText($"[Threading] {label}: Answer part 1. Part 2.")
+            .AddAttachment(new TeamsAttachment
+            {
+                ContentType = AttachmentContentType.AdaptiveCard,
+                Content = new JsonObject
+                {
+                    ["type"] = "AdaptiveCard",
+                    ["version"] = "1.5",
+                    ["body"] = new JsonArray(new JsonObject
+                    {
+                        ["type"] = "TextBlock",
+                        ["text"] = $"[Threading] {label} final card",
+                        ["wrap"] = true
+                    })
+                }
+            })
+            .AddEntity(new StreamInfoEntity { StreamType = StreamTypes.Final, StreamId = streamId });
+        final.ReplyToId = rootId;
+        SendActivityResponse? finalized = await SendAsync(final, firstRequest: false);
+        _output.WriteLine($"{label}: final accepted for stream {streamId}, response id {finalized?.Id ?? "(empty)"}");
+
+        _output.WriteLine($"{label}: replacing stream {streamId} content/card with a post-final addressability edit; not final-card UI evidence.");
+        UpdateActivityResponse updated = await _f.ConversationClient.UpdateActivityAsync(
+            activityConversationId,
+            streamId,
+            Message($"[Threading] {label}: post-final addressability edit at `{DateTime.UtcNow:s}`"),
+            _f.ServiceUrl,
+            requestContext: Context);
+        Assert.Equal(streamId, updated.Id);
+
+        Task<SendActivityResponse?> SendAsync(TeamsActivityInput activity, bool firstRequest)
+        {
+            bool useReplyChain = placed && (scope != "channel" || firstRequest);
+            _output.WriteLine($"{label}: POST {(useReplyChain ? "replyChains" : "activities")}, stream retained as {activity.Entities?.OfType<StreamInfoEntity>().Single().StreamId ?? "(new)"}");
+            return useReplyChain
+                ? _f.ConversationClient.SendReplyChainActivityAsync(conversationId, rootId, activity, _f.ServiceUrl, requestContext: Context)
+                : _f.ConversationClient.SendActivityAsync(activityConversationId, activity, _f.ServiceUrl, requestContext: Context);
+        }
     }
 
     [SkippableTheory(Timeout = 15000)]
