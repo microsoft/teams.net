@@ -130,6 +130,32 @@ public sealed class TeamsStreamingWriter
     }
 
     /// <summary>
+    /// Creates an independent writer with per-stream placement, bound to the given context.
+    /// </summary>
+    /// <param name="context">The inbound activity context.</param>
+    /// <param name="options">Placement options for this writer; null options or a null placement select <see cref="StreamPlacement.Thread"/>.</param>
+    /// <returns>A separate writer whose sends and finalization are managed by the caller.</returns>
+    /// <remarks>
+    /// Placement uses the existing inbound thread eligibility rules and does not read the app's reply mode.
+    /// Channels stay in the inbound message's thread; an activity without the required thread identifiers keeps its existing placement.
+    /// This API is in preview and may change in the future. Diagnostic: ExperimentalTeamsThreading
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">The context is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The supplied placement is unsupported.</exception>
+    public static TeamsStreamingWriter CreateFromContext<TActivity>(Context<TActivity> context, CreateStreamOptions? options) where TActivity : TeamsActivity
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        StreamPlacement requestedPlacement = options?.Placement ?? StreamPlacement.Thread;
+        if (requestedPlacement is not (StreamPlacement.MatchLevel or StreamPlacement.Thread))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), requestedPlacement, "Unsupported stream placement.");
+        }
+
+        ReplyChainPlacement? placement = context.GetInboundReplyChainPlacement(useOriginAsRoot: requestedPlacement == StreamPlacement.Thread);
+        return new TeamsStreamingWriter(context.TeamsBotApplication.ConversationClient, context.Activity, context.TeamsBotApplication.Logger, placement is null ? null : new TeamsStreamingWriterOptions(placement));
+    }
+
+    /// <summary>
     /// Sends an informative placeholder (streamType = "informative").
     /// Optional — if omitted the first <see cref="AppendResponseAsync(string, CancellationToken)"/> call begins the stream.
     /// </summary>

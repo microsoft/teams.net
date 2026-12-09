@@ -944,6 +944,147 @@ public class ContextReplyChainPlacementTests
         Assert.Equal(ChannelThreadConversationId, harness.Send.ConversationId);
     }
 
+    [Theory]
+    [InlineData("null", true)]
+    [InlineData("empty", true)]
+    [InlineData("null-placement", true)]
+    [InlineData("thread", true)]
+    [InlineData("enum-default", true)]
+    [InlineData("match-level", false)]
+    [InlineData("legacy", false)]
+    public async Task CreateFromContext_OptionsSelectPlacementWithoutChangingExistingCalls(string choice, bool threaded)
+    {
+        foreach (string chat in new[] { "personal", "group" })
+        {
+            Harness harness = CreateHarness(replyMode: ReplyMode.Quote);
+            Context<TeamsActivity> context = new(harness.App, TopLevelChatShape("typed-message", chat));
+            CreateStreamOptions? options = choice switch
+            {
+                "null" => null,
+                "empty" => new(),
+                "null-placement" => new() { Placement = null },
+                "thread" => new() { Placement = StreamPlacement.Thread },
+                "enum-default" => new() { Placement = default(StreamPlacement) },
+                _ => new() { Placement = StreamPlacement.MatchLevel }
+            };
+            Func<Context<TeamsActivity>, TeamsStreamingWriter> oldFactory = TeamsStreamingWriter.CreateFromContext;
+            TeamsStreamingWriter writer = choice == "legacy" ? oldFactory(context) : TeamsStreamingWriter.CreateFromContext(context, options);
+            Assert.Equal(0, harness.Reply.Calls + harness.Send.Calls);
+
+            await writer.AppendResponseAsync("Answer");
+
+            Assert.Equal(threaded ? 1 : 0, harness.Reply.Calls);
+            Assert.Equal(threaded ? 0 : 1, harness.Send.Calls);
+            Assert.Equal(threaded ? chat == "group" ? GroupChatId : ChatId : context.Activity.Conversation!.Id,
+                threaded ? harness.Reply.ConversationId : harness.Send.ConversationId);
+            if (threaded)
+                Assert.Equal("100", harness.Reply.ActivityId);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(TopLevelChatShapes))]
+    public async Task CreateFromContext_ThreadOption_ReusesOriginEligibilityAcrossChatActivities(string shape, string chat)
+    {
+        Harness harness = CreateHarness();
+        Context<TeamsActivity> context = new(harness.App, TopLevelChatShape(shape, chat));
+
+        await TeamsStreamingWriter.CreateFromContext(context, new() { Placement = StreamPlacement.Thread }).AppendResponseAsync("Answer");
+
+        Assert.Equal(1, harness.Reply.Calls);
+        Assert.Equal(chat == "group" ? GroupChatId : ChatId, harness.Reply.ConversationId);
+        Assert.Equal("100", harness.Reply.ActivityId);
+        Assert.Equal(0, harness.Send.Calls);
+    }
+
+    [Theory]
+    [InlineData("targeted")]
+    [InlineData("missing-chat")]
+    [InlineData("blank-chat")]
+    [InlineData("missing-root")]
+    [InlineData("blank-root")]
+    [InlineData("zero-root")]
+    [InlineData("opaque-root")]
+    public async Task CreateFromContext_ThreadOption_DoesNotBypassOriginEligibility(string shape)
+    {
+        Harness harness = CreateHarness();
+        TeamsActivity activity = TopLevelChatShape("typed-message", "personal");
+        switch (shape)
+        {
+            case "targeted": activity.Recipient!.IsTargeted = true; break;
+            case "missing-chat": activity.ChannelData!.Chat = null; break;
+            case "blank-chat": activity.ChannelData!.Chat = new ChatInfo(" ", null); break;
+            case "missing-root": activity.ChannelData!.ReplyChain = null; break;
+            case "blank-root": activity.ChannelData!.ReplyChain = new ReplyChainInfo(" "); break;
+            case "zero-root": activity.Id = "0"; activity.ChannelData!.ReplyChain = new ReplyChainInfo("0"); break;
+            case "opaque-root": activity.Id = "opaque"; activity.ChannelData!.ReplyChain = new ReplyChainInfo("opaque"); break;
+        }
+
+        await TeamsStreamingWriter.CreateFromContext(new Context<TeamsActivity>(harness.App, activity), null).AppendResponseAsync("Answer");
+
+        Assert.Equal(0, harness.Reply.Calls);
+        Assert.Equal(1, harness.Send.Calls);
+        Assert.Equal(OpaqueConversationId, harness.Send.ConversationId);
+    }
+
+    [Theory]
+    [InlineData("personal", false)]
+    [InlineData("groupChat", false)]
+    [InlineData("channel", false)]
+    [InlineData("channel", true)]
+    [InlineData("invoke", false)]
+    public async Task CreateFromContext_BothOptions_PreserveExistingThreadAndChannelPlacement(string scope, bool root)
+    {
+        foreach (StreamPlacement placement in new[] { StreamPlacement.MatchLevel, StreamPlacement.Thread })
+        {
+            Harness harness = CreateHarness();
+            TeamsActivity activity = scope == "invoke"
+                ? Shape("card-invoke", messageId: null, replyChainId: "100")
+                : Shape("typed-message", messageId: root ? "100" : "105", replyChainId: "100",
+                    conversationType: scope, chatId: scope == "groupChat" ? GroupChatId : ChatId);
+
+            await TeamsStreamingWriter.CreateFromContext(new Context<TeamsActivity>(harness.App, activity),
+                new() { Placement = placement }).AppendResponseAsync("Answer");
+
+            Assert.Equal(1, harness.Reply.Calls);
+            Assert.Equal(scope == "channel" ? ChannelId : scope == "groupChat" ? GroupChatId : ChatId, harness.Reply.ConversationId);
+            Assert.Equal("100", harness.Reply.ActivityId);
+            Assert.Equal(0, harness.Send.Calls);
+        }
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(42)]
+    public async Task CreateFromContext_InvalidPlacement_IsRejectedBeforeConstructionOrSending(int value)
+    {
+        Harness harness = CreateHarness();
+        Context<TeamsActivity> context = new(harness.App, TopLevelChatShape("typed-message", "personal"));
+        TeamsConversation? conversation = context.Activity.Conversation;
+        context.Activity.Conversation = null;
+
+        ArgumentOutOfRangeException error = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            TeamsStreamingWriter.CreateFromContext(context, new() { Placement = (StreamPlacement)value }));
+
+        Assert.Equal("options", error.ParamName);
+        Assert.Equal((StreamPlacement)value, error.ActualValue);
+        Assert.Equal(0, harness.Reply.Calls + harness.Send.Calls);
+        context.Activity.Conversation = conversation;
+        await TeamsStreamingWriter.CreateFromContext(context, null).AppendResponseAsync("Valid");
+        Assert.Equal(1, harness.Reply.Calls);
+    }
+
+    [Fact]
+    public void CreateFromContext_OptionsOverload_RequiresItsSecondArgumentAndChecksContext()
+    {
+        System.Reflection.MethodInfo overload = Assert.Single(typeof(TeamsStreamingWriter).GetMethods(),
+            method => method.Name == nameof(TeamsStreamingWriter.CreateFromContext) && method.GetParameters().Length == 2);
+        Assert.False(overload.GetParameters()[1].IsOptional);
+        ArgumentNullException error = Assert.Throws<ArgumentNullException>(() =>
+            TeamsStreamingWriter.CreateFromContext<TeamsActivity>(null!, new()));
+        Assert.Equal("context", error.ParamName);
+    }
+
     [Fact]
     public async Task CreateFromContext_ChannelInboundInsideThread_StartsTheStreamInThatChain()
     {
