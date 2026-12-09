@@ -26,6 +26,7 @@ public class TeamsStreamingWriterTests
         public List<HttpRequestMessage> Requests { get; } = [];
         public HttpRequestException? NextException { get; set; }
         public Task? ResponseDelay { get; set; }
+        public Func<HttpRequestMessage, HttpResponseMessage?>? ResponseOverride { get; set; }
 
         public void EnqueueResponse(string jsonBody, HttpStatusCode statusCode = HttpStatusCode.OK)
             => _responses.Enqueue(new HttpResponseMessage(statusCode)
@@ -47,9 +48,9 @@ public class TeamsStreamingWriterTests
                 throw exception;
             }
 
-            HttpResponseMessage response = _responses.Count > 0
+            HttpResponseMessage response = ResponseOverride?.Invoke(request) ?? (_responses.Count > 0
                 ? _responses.Dequeue()
-                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"default-id\"}") };
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"default-id\"}") });
             if (ResponseDelay is { } delay)
                 await delay.WaitAsync(cancellationToken);
             return response;
@@ -102,7 +103,8 @@ public class TeamsStreamingWriterTests
             ReplyChain = new ReplyChainInfo("100")
         };
         Context<TeamsActivity> context = new(app, activity);
-        TeamsStreamingWriter threaded = TeamsStreamingWriter.CreateFromContext(context, new() { Placement = StreamPlacement.Thread });
+        Plan standalone = Plan.CreateFromContext(context);
+        TeamsStreamingWriter threaded = TeamsStreamingWriter.CreateFromContext(context);
         TeamsStreamingWriter matched = TeamsStreamingWriter.CreateFromContext(context, new() { Placement = StreamPlacement.MatchLevel });
         Assert.NotSame(threaded, matched);
         Assert.NotSame(threaded, TeamsStreamingWriter.CreateFromContext(context, null));
@@ -135,7 +137,7 @@ public class TeamsStreamingWriterTests
         await Task.WhenAll(threadWrite, matchWrite);
         handler.ResponseDelay = null;
         Assert.Equal(2, handler.Requests.Count);
-        await threaded.FinalizeResponseAsync();
+        await threaded.FinalizeResponseAsync(standalone.Completion());
         Assert.Equal(3, handler.Requests.Count);
         await matched.FinalizeResponseAsync();
         Assert.Equal(4, handler.Requests.Count);
@@ -153,12 +155,67 @@ public class TeamsStreamingWriterTests
         for (int i = 0; i < handler.RequestBodies.Count; i++)
         {
             JsonNode body = JsonNode.Parse(handler.RequestBodies[i])!;
-            JsonNode info = Assert.Single(body["entities"]!.AsArray())!;
+            JsonNode info = Assert.Single(body["entities"]!.AsArray(), entity => entity!["type"]!.GetValue<string>() == "streaminfo")!;
             Assert.Equal(i % 2 == 0 ? "Thread answer" : "Match answer", body["text"]!.GetValue<string>());
             Assert.Equal("100", body["replyToId"]!.GetValue<string>());
             Assert.Equal(i < 2 ? "streaming" : "final", info["streamType"]!.GetValue<string>());
             Assert.Equal(i < 2 ? null : i == 2 ? "thread-stream" : "match-stream", info["streamId"]?.GetValue<string>());
         }
+        JsonNode streamedFinal = JsonNode.Parse(handler.RequestBodies[2])!;
+        JsonNode planInfo = Assert.Single(streamedFinal["entities"]!.AsArray(), entity => entity!["type"]!.GetValue<string>() == "planInfo")!;
+        Assert.Equal("complete", planInfo["planType"]!.GetValue<string>());
+
+        await standalone.CompleteAsync("Standalone answer");
+
+        Assert.Equal(5, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Post, handler.Requests[4].Method);
+        Assert.Equal(conversation, handler.Requests[4].RequestUri!.AbsolutePath.TrimEnd('/'));
+        JsonNode completed = JsonNode.Parse(handler.RequestBodies[4])!;
+        Assert.Equal("Standalone answer", completed["text"]!.GetValue<string>());
+        Assert.Equal("100", completed["replyToId"]!.GetValue<string>());
+        Assert.DoesNotContain("streaminfo", completed.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("personal", ReplyMode.Quote)]
+    [InlineData("personal", ReplyMode.Thread)]
+    [InlineData("groupChat", ReplyMode.Quote)]
+    [InlineData("groupChat", ReplyMode.Thread)]
+    public async Task ContextFactory_DefaultFirstReplyChainRequest_WhenForbidden_ThrowsWithoutFallback(string scope, ReplyMode replyMode)
+    {
+        const string message = "Reply chain not supported in this conversation";
+        const string chain = "/amer/v3/conversations/19%3Achat%40thread.v2/replyChains/100";
+        FakeHttpMessageHandler handler = new()
+        {
+            ResponseOverride = request => request.RequestUri!.AbsolutePath == chain
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("""{"error":{"message":"Reply chain not supported in this conversation"}}""")
+                }
+                : null
+        };
+        using HttpClient http = new(handler);
+        ConversationClient client = new(http, NullLogger<ConversationClient>.Instance);
+        UserTokenClient token = new(http, new ConfigurationBuilder().Build(), NullLogger<UserTokenClient>.Instance);
+        TeamsBotApplication app = new(new ApiClient(http, client, token), new HttpContextAccessor(),
+            NullLogger<TeamsBotApplication>.Instance, new TeamsBotApplicationOptions { AppId = "test-app-id", ReplyMode = replyMode });
+        TeamsActivity activity = CreateReferenceActivity();
+        activity.Id = "100";
+        activity.Conversation!.ConversationType = new ConversationType(scope);
+        activity.ChannelData = new TeamsChannelData { Chat = new ChatInfo("19:chat@thread.v2", null), ReplyChain = new ReplyChainInfo("100") };
+        TeamsStreamingWriter writer = TeamsStreamingWriter.CreateFromContext(new Context<TeamsActivity>(app, activity));
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => writer.AppendResponseAsync("Answer"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        HttpRequestMessage request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.Equal(chain, request.RequestUri!.AbsolutePath);
+        JsonNode body = JsonNode.Parse(Assert.Single(handler.RequestBodies))!;
+        JsonNode info = Assert.Single(body["entities"]!.AsArray())!;
+        Assert.Equal("streaming", info["streamType"]!.GetValue<string>());
+        Assert.Null(info["streamId"]);
     }
 
     private sealed class CapturingLogger : ILogger
