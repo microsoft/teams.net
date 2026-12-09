@@ -217,10 +217,10 @@ static async Task RunConcurrentStreamsDemoAsync(TeamsStreamingWriter writer, Tea
         .WithText("Match-level stream: first part. Final part.")
         .AddAttachment(CreateSimpleCard("Match-level stream card"));
 
-    // The service can throttle streams that send or finish simultaneously in the same conversation.
-    await Task.WhenAll(
-        writer.FinalizeResponseAsync(defaultFinal, cancellationToken),
-        matching.FinalizeResponseAsync(matchingFinal, cancellationToken));
+    // Finals are spaced because the service can throttle simultaneous finalization in one conversation.
+    await writer.FinalizeResponseAsync(defaultFinal, cancellationToken);
+    await Task.Delay(1000, cancellationToken);
+    await matching.FinalizeResponseAsync(matchingFinal, cancellationToken);
 }
 
 static async Task RunExtendedMarkdownDemoAsync(TeamsStreamingWriter writer, CancellationToken cancellationToken)
