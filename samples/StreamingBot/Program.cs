@@ -45,7 +45,7 @@ teamsApp.OnMessage(async (context, cancellationToken) =>
     {
         TeamsStreamingWriter matching = TeamsStreamingWriter.CreateFromContext(
             context, new CreateStreamOptions { Placement = StreamPlacement.MatchLevel });
-        await RunConcurrentStreamsDemoAsync(writer, matching, cancellationToken);
+        await RunConcurrentStreamsDemoAsync(writer, matching, webApp.Logger, cancellationToken);
         return;
     }
 
@@ -198,7 +198,7 @@ static async Task RunMultiStreamDemoAsync(TeamsStreamingWriter writer, TeamsStre
     await matching.FinalizeResponseAsync(cancellationToken: cancellationToken);
 }
 
-static async Task RunConcurrentStreamsDemoAsync(TeamsStreamingWriter writer, TeamsStreamingWriter matching, CancellationToken cancellationToken)
+static async Task RunConcurrentStreamsDemoAsync(TeamsStreamingWriter writer, TeamsStreamingWriter matching, ILogger logger, CancellationToken cancellationToken)
 {
     await Task.WhenAll(
         writer.SendInformativeUpdateAsync("Default stream: preparing a response...", cancellationToken),
@@ -218,9 +218,22 @@ static async Task RunConcurrentStreamsDemoAsync(TeamsStreamingWriter writer, Tea
         .AddAttachment(CreateSimpleCard("Match-level stream card"));
 
     // Finals are spaced because the service can throttle simultaneous finalization in one conversation.
-    await writer.FinalizeResponseAsync(defaultFinal, cancellationToken);
-    await Task.Delay(1000, cancellationToken);
-    await matching.FinalizeResponseAsync(matchingFinal, cancellationToken);
+    try
+    {
+        await writer.FinalizeResponseAsync(defaultFinal, cancellationToken);
+    }
+    finally
+    {
+        await Task.Delay(1000, CancellationToken.None);
+        try
+        {
+            await matching.FinalizeResponseAsync(matchingFinal, CancellationToken.None);
+        }
+        catch (Exception error)
+        {
+            logger.LogError(error, "Failed to finalize the match-level stream.");
+        }
+    }
 }
 
 static async Task RunExtendedMarkdownDemoAsync(TeamsStreamingWriter writer, CancellationToken cancellationToken)
