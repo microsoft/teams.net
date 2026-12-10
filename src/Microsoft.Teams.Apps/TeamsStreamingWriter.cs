@@ -447,7 +447,7 @@ public sealed class TeamsStreamingWriter
     }
 
     /// <summary>
-    /// Sends a message that does not update an existing streamed message.
+    /// Sends stream requests, including content updates and final messages.
     /// It goes through the reply chain (thread) when the writer has a placement, and to the conversation otherwise.
     /// In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number, it is sent to the conversation instead, once.
     /// Any other failure propagates.
