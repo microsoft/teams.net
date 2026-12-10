@@ -52,6 +52,8 @@ namespace Microsoft.Teams.Apps;
 ///     await writer.FinalizeResponseAsync();
 /// </code>
 ///
+/// The caller awaits <see cref="FinalizeResponseAsync"/> to finish each response; the SDK does not finalize writers when a handler returns.
+/// A started response that is never finalized is left to the Teams service's streaming timeout.
 /// The writer is reusable: appending or sending an informative update after
 /// <see cref="FinalizeResponseAsync"/> reopens the stream on the same instance and starts a new
 /// streamed message. Finalizing is idempotent until the next append/informative update.
@@ -116,7 +118,7 @@ public sealed class TeamsStreamingWriter
 
     /// <summary>
     /// Creates a <see cref="TeamsStreamingWriter"/> bound to the given context.
-    /// The default stream uses thread placement independently of the app's reply mode.
+    /// This overload uses thread placement independently of the app's reply mode.
     /// In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
     /// The overload accepting <see cref="CreateStreamOptions"/> supports <see cref="StreamPlacement.MatchLevel"/> to keep the inbound level instead.
     /// In a channel the stream starts in the reply chain of the inbound message.
