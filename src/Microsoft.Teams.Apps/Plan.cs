@@ -69,7 +69,7 @@ public sealed class Plan
     /// <summary>Creates a standalone helper bound to the incoming activity's own ID.</summary>
     /// <remarks>
     /// In a chat, a standalone <c>CompleteAsync</c> is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
-    /// Typing updates, completions in a channel, and targeted prompts use the conversation.
+    /// Typing updates and completions in a channel use the conversation. Plans aren't supported for targeted prompts.
     /// To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
     /// </remarks>
     public static Plan CreateFromContext<TActivity>(Context<TActivity> context) where TActivity : TeamsActivity
