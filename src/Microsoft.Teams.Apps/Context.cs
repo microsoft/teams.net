@@ -9,6 +9,7 @@ using Microsoft.Teams.Apps.Schema;
 using Microsoft.Teams.Apps.Schema.Entities;
 using Microsoft.Teams.Apps.State;
 using Microsoft.Teams.Core;
+using Microsoft.Teams.Core.Schema;
 
 namespace Microsoft.Teams.Apps;
 
@@ -214,6 +215,8 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
     /// For inbound activities without <c>channelData.replyChain.id</c>, and other inbound activities, the reply is sent to the inbound conversation.
     /// A typing activity never starts a new thread.
     /// The reply quotes the inbound activity only when that activity can be quoted, so a reply to a card action or another invoke is sent without a quote.
+    /// When the inbound message is targeted, a new message without a recipient is targeted at the inbound sender when available.
+    /// To send it publicly, set a recipient that is not targeted.
     /// <see cref="ReplyOptions.Mode"/> overrides the app's <see cref="TeamsBotApplicationOptions.ReplyMode"/> setting.
     /// In <see cref="ReplyMode.Thread"/> mode the quote is left out when the reply lands in a thread, and in a chat <see cref="ReplyMode.Quote"/> mode keeps the reply at the level of the inbound activity. See <see cref="ReplyMode"/>.
     /// </remarks>
@@ -418,6 +421,8 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
     /// targeted message visible only to that recipient.
     /// </summary>
     /// <remarks>
+    /// When the inbound message is targeted, a new message without a recipient is targeted at the inbound sender when available.
+    /// To send it publicly, set a recipient that is not targeted.
     /// In a chat, sends into the reply chain (thread) when the inbound activity is inside one, and at top level otherwise.
     /// The inbound activity can be a message, a card action, an invoke, a reaction, an edit or a delete.
     /// In a channel, sends into the reply chain of the inbound message.
@@ -444,6 +449,20 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
     {
         string conversationId = Activity.Conversation?.Id
             ?? throw new InvalidOperationException("Activity.Conversation.Id is required to send an activity.");
+
+        // A message answering a targeted inbound message is targeted at its sender unless the caller chose a recipient.
+        // This works on a copy so the caller's activity is left as it was.
+        if (activity is MessageActivityInput replyMessage
+            && replyMessage.Type == TeamsActivityTypes.Message
+            && replyMessage.Recipient is null
+            && replyMessage.Id is null
+            && Activity.Recipient?.IsTargeted == true
+            && Activity.From is { } sender)
+        {
+            replyMessage = replyMessage.Copy();
+            replyMessage.Recipient = new ChannelAccount { Id = sender.Id, Name = sender.Name, TenantId = sender.TenantId, IsTargeted = true };
+            activity = replyMessage;
+        }
 
         bool isTargeted = activity.Recipient?.IsTargeted == true;
 
