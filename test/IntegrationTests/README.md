@@ -70,6 +70,8 @@ Place your `.runsettings` files in the `.runsettings/` directory (gitignored).
   <!-- Chat id (channelData.chat.id) of a personal conversation with the bot.
        Read only by the Threading tests, which skip when it is unset. -->
   <TEST_PERSONALCONVERSATIONID>19:...</TEST_PERSONALCONVERSATIONID>
+  <!-- Chat id of an existing group with the bot or configured agentic user; group streaming cases skip when unset. -->
+  <TEST_GROUPCONVERSATIONID>19:...</TEST_GROUPCONVERSATIONID>
   <!-- ID of a Purview sensitivity label published in the tenant; SensitivityLabels tests skip when unset -->
   <TEST_SENSITIVITYLABELID>defa4170-...</TEST_SENSITIVITYLABELID>
 </EnvironmentVariables>
@@ -91,6 +93,11 @@ dotnet test IntegrationTests/IntegrationTests.csproj \
 dotnet test IntegrationTests/IntegrationTests.csproj \
   --settings IntegrationTests/.runsettings/botid-prod.runsettings \
   --filter "Category!=Diagnostic"
+
+# Streaming service sequences only, on a ring that serves streaming reply chains
+dotnet test IntegrationTests/IntegrationTests.csproj \
+  --settings IntegrationTests/.runsettings/botid-canary.runsettings \
+  --filter "FullyQualifiedName~ThreadingTests.StreamSequence_RetainsServerIdThroughFinalCard"
 
 # With TRX output for CI
 dotnet test IntegrationTests/IntegrationTests.csproj \
@@ -122,9 +129,11 @@ The tenant enforces a call quota that a single full run already approaches. Runn
 | `ErrorHandling` | 3 | Error cases (compat layer) |
 | `Files` | 24 | Pasted inline images and file download (`context.Files`), offline and against Graph |
 | `SensitivityLabels` | 3 | Send with message and citation sensitivity labels |
-| `Threading` | 14 | Reply inside a reply chain (thread), personal and channel, including a reply that quotes its root, a typing activity, a targeted reply (channel only) and a reply under a deleted root, plain and (personal only) quoting it. They send what each reply mode produces, a quoted reply for the default `Combined` and a plain one for `Thread`, without setting a mode, because `ReplyAsync` applies it before sending. Needs a ring that serves `replyChains` (canary). The personal cases skip when `TEST_PERSONALCONVERSATIONID` is unset |
+| `Threading` | 20 | Reply inside a reply chain (thread), personal and channel, including a reply that quotes its root, a typing activity, a targeted reply (channel only) and a reply under a deleted root, plain and (personal only) quoting it. They send what each reply mode produces, a quoted reply for the default `Combined` and a plain one for `Thread`, without setting a mode, because `ReplyAsync` applies it before sending. Includes six streaming cases across personal/group chats and channels. Needs a ring that serves `replyChains` and streaming (canary). Personal/group cases skip when their optional chat setting is unset |
 
-> These account for 109 of the suite's 114 tests; the remaining 5 (the HtmlWidget tests) carry no `Category` trait. A filter naming a category that does not exist prints `No test matches the given testcase filter` and **exits 0**, so a typo looks exactly like a clean pass.
+Streaming cases edit the final message to check addressability; they verify service acceptance, not Teams client thread membership or card placement.
+
+> Not every test carries a `Category` trait. A filter naming a category that does not exist prints `No test matches the given testcase filter` and **exits 0**, so a typo looks exactly like a clean pass.
 
 ### Files tests
 
@@ -183,7 +192,7 @@ The `Files` classes need different things:
 
 ## Known Limitations
 
-- **Expected skips**: tests are skipped by design via `Skip.If` guards (paged members and reactions on canary, widgets off canary, personal-chat threading without `TEST_PERSONALCONVERSATIONID`, Files without Graph access, `SensitivityLabels` without `TEST_SENSITIVITYLABELID`). Skips are not failures. The suite lists 114 tests, and the number skipped depends on the tenant and ring, so a correctly provisioned tenant should report 0 failed.
+- **Expected skips**: tests are skipped by design via `Skip.If` guards (paged members and reactions on canary, widgets off canary, personal/group-chat threading without their configured chat IDs, Files without Graph access, `SensitivityLabels` without `TEST_SENSITIVITYLABELID`). Skips are not failures. The suite lists 122 tests, and the number skipped depends on the tenant and ring, so a correctly provisioned tenant should report 0 failed.
 
   [Files tests](#files-tests) says when each `Files` class skips. With an agentic user configured, `FilesGraphIntegrationTests` also skips 9 of its 10 agentic cases when its fixture gets a Graph token but can't seed or find a file, and all 10 when it gets no token. When the token carries no `Files.*` or `Sites.*` scope, the one that's left, `AgenticUser_GraphToken_CarriesAFileCapableScope`, fails rather than skips, so a blueprint with no Graph file permission shows up as a failure.
 - **Agentic identity**: Targeted activities, paged members, and reactions return 500/404 with agentic identity. These are service-side limitations pending investigation.
