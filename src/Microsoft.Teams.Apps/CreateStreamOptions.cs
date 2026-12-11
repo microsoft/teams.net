@@ -9,6 +9,7 @@ namespace Microsoft.Teams.Apps;
 /// <remarks>
 /// This API is in preview and may change in the future. Diagnostic: ExperimentalTeamsThreading
 /// </remarks>
+[System.Diagnostics.CodeAnalysis.Experimental("ExperimentalTeamsThreading")]
 public sealed class CreateStreamOptions
 {
     /// <summary>

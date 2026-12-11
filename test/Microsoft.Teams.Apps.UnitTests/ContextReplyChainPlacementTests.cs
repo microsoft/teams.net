@@ -2034,7 +2034,8 @@ public class ContextReplyChainPlacementTests
     private static MessageActivity InboundInThread() => Inbound(
         conversationId: OpaqueConversationId,
         id: "1793257586005",
-        channelData: new { chat = new { id = ChatId }, replyChain = new { id = "root-1" } });
+        channelData: new { chat = new { id = ChatId }, replyChain = new { id = "root-1" } },
+        conversationType: "personal");
 
     private static MessageActivity Inbound(string conversationId, string id, object channelData, string? conversationType = null)
     {

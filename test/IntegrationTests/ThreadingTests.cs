@@ -197,6 +197,10 @@ public class ThreadingTests : IClassFixture<IntegrationTestFixture>
         final.ReplyToId = rootId;
         SendActivityResponse? finalized = await SendAsync(final, firstRequest: false);
         _output.WriteLine($"{label}: final accepted for stream {streamId}, response id {finalized?.Id ?? "(empty)"}");
+        if (!string.IsNullOrEmpty(finalized?.Id))
+        {
+            Assert.Equal(streamId, finalized.Id);
+        }
 
         _output.WriteLine($"{label}: replacing stream {streamId} content/card with a post-final addressability edit; not final-card UI evidence.");
         UpdateActivityResponse updated = await _f.ConversationClient.UpdateActivityAsync(

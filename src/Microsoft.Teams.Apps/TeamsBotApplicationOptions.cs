@@ -26,6 +26,7 @@ public sealed class TeamsBotApplicationOptions : BotApplicationOptions
     /// How the context's <see cref="Context{TActivity}.ReplyAsync(MessageActivityInput, ReplyOptions?, CancellationToken)"/> places and quotes its response. See <see cref="Apps.ReplyMode"/>.
     /// A mode passed to a single reply call with <see cref="ReplyOptions.Mode"/> overrides this setting.
     /// <see cref="ReplyMode.Quote"/> quotes the inbound message and matches the reply to the level of that message.
+    /// Streams don't read this setting; choose a writer's placement with <see cref="CreateStreamOptions"/>.
     /// Defaults to <see cref="ReplyMode.Combined"/>.
     /// It is not read from configuration; set it in code, e.g. <c>builder.Services.AddTeamsBotApplication(options => options.ReplyMode = ReplyMode.Quote)</c>.
     /// </summary>

@@ -10,6 +10,7 @@ namespace Microsoft.Teams.Apps;
 /// Both values stay in the inbound message's thread in a channel.
 /// This API is in preview and may change in the future. Diagnostic: ExperimentalTeamsThreading
 /// </remarks>
+[System.Diagnostics.CodeAnalysis.Experimental("ExperimentalTeamsThreading")]
 public enum StreamPlacement
 {
     /// <summary>

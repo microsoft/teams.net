@@ -62,7 +62,7 @@ public class TeamsStreamingWriterTests
         Type = TeamsActivityTypes.Message,
         ServiceUrl = new Uri("https://smba.trafficmanager.net/amer/"),
         ChannelId = "msteams",
-        Conversation = TeamsConversation.FromConversation(new Conversation { Id = "conv-123" }),
+        Conversation = new TeamsConversation { Id = "conv-123", ConversationType = new ConversationType("personal") },
         From = TeamsChannelAccount.FromChannelAccount(new ChannelAccount { Id = "user-123", Name = "User" }),
         Recipient = TeamsChannelAccount.FromChannelAccount(new ChannelAccount { Id = "bot-123", Name = "Bot" })
     };
@@ -1310,11 +1310,12 @@ public class TeamsStreamingWriterTests
     [InlineData("groupChat", true)]
     [InlineData("channel", true)]
     [InlineData("unplaced", true)]
+    [InlineData("untyped", false)]
     public async Task StreamRequests_UseTheExpectedRouteAndKeepTheInitialIdAndFinalMetadata(string scope, bool informativeFirst)
     {
         TeamsActivity reference = CreateReferenceActivity();
         reference.Id = "inbound-activity-id";
-        reference.Conversation!.ConversationType = new ConversationType(scope == "unplaced" ? "personal" : scope);
+        reference.Conversation!.ConversationType = scope == "untyped" ? null : new ConversationType(scope == "unplaced" ? "personal" : scope);
         ReplyChainPlacement? placement = scope switch
         {
             "unplaced" => null,
@@ -1346,7 +1347,7 @@ public class TeamsStreamingWriterTests
         Assert.Equal(informativeFirst ? 4 : 3, handler.Requests.Count);
         for (int i = 0; i < handler.Requests.Count; i++)
         {
-            string path = scope == "unplaced" || (scope == "channel" && i > 0)
+            string path = scope == "unplaced" || ((scope == "channel" || scope == "untyped") && i > 0)
                 ? ConversationUrlPart
                 : scope == "channel" ? ChannelReplyChainUrlPart : ReplyChainUrlPart;
             Assert.Equal(HttpMethod.Post, handler.Requests[i].Method);

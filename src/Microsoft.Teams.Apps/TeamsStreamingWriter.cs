@@ -90,6 +90,11 @@ public sealed class TeamsStreamingWriter
     private bool _timedOut;
     private readonly System.Text.StringBuilder _accumulated = new();
     private DateTime _lastChunkSent = DateTime.MinValue;
+
+    // Chunks and the final share this route check so they stay in the same place: the first request, and every chat-thread request, is sent as a new message.
+    // A reference without a conversation type sends only the first request through the reply chain.
+    private bool UsesNewMessageRoute => _streamId is null
+        || (_replyChain is { InChannel: false } && _reference.Conversation?.ConversationType is { } type && type != ConversationTypes.Channel);
     // The most recent streamed chunk's text format (set by AppendResponseAsync with a
     // MessageActivityInput carrying a TextFormat). Applied to subsequent streamed chunks and
     // used as the final message's default format unless the caller sets one explicitly.
@@ -125,8 +130,10 @@ public sealed class TeamsStreamingWriter
     /// In a channel, when the service answers HTTP 404 to the reply chain call and the reply chain id is a plain non-zero number, the first message is sent to the inbound conversation instead.
     /// An inbound activity without <c>channelData.replyChain.id</c> is not placed in a reply chain.
     /// </summary>
+#pragma warning disable ExperimentalTeamsThreading // the stable overload uses the default thread placement
     public static TeamsStreamingWriter CreateFromContext<TActivity>(Context<TActivity> context) where TActivity : TeamsActivity
         => CreateFromContext(context, null);
+#pragma warning restore ExperimentalTeamsThreading
 
     /// <summary>
     /// Creates an independent writer with per-stream placement, bound to the given context.
@@ -141,6 +148,7 @@ public sealed class TeamsStreamingWriter
     /// </remarks>
     /// <exception cref="ArgumentNullException">The context is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The supplied placement is unsupported.</exception>
+    [System.Diagnostics.CodeAnalysis.Experimental("ExperimentalTeamsThreading")]
     public static TeamsStreamingWriter CreateFromContext<TActivity>(Context<TActivity> context, CreateStreamOptions? options) where TActivity : TeamsActivity
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -312,7 +320,7 @@ public sealed class TeamsStreamingWriter
 
         try
         {
-            if (_streamId is null || _replyChain is { InChannel: false })
+            if (UsesNewMessageRoute)
             {
                 await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
@@ -353,7 +361,7 @@ public sealed class TeamsStreamingWriter
     {
         try
         {
-            if (_streamId is null || _replyChain is { InChannel: false })
+            if (UsesNewMessageRoute)
             {
                 return await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
