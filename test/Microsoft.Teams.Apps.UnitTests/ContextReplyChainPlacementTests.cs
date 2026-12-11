@@ -1900,16 +1900,36 @@ public class ContextReplyChainPlacementTests
         Assert.Equal(0, harness.Send.Calls);
     }
 
-    [Fact]
-    public async Task PlanCompleteAsync_TopLevelChatMessage_SendsToInboundConversation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanCompleteAsync_TopLevelChatMessage_StartsAThreadUnlessTargeted(bool targeted)
     {
         Harness harness = CreateHarness();
-        Plan plan = Plan.CreateFromContext(new Context<TeamsActivity>(harness.App, TopLevelChatShape("typed-message", "group")));
+        TeamsActivity inbound = TopLevelChatShape("typed-message", "group");
+        if (targeted)
+        {
+            inbound.Recipient!.IsTargeted = true;
+        }
+        Plan plan = Plan.CreateFromContext(new Context<TeamsActivity>(harness.App, inbound));
 
+        await plan.StartAsync([]);
         await plan.CompleteAsync("Done");
 
         Assert.Equal(GroupChatId, harness.Send.ConversationId);
-        Assert.Equal(0, harness.Reply.Calls);
+        if (targeted)
+        {
+            Assert.Equal(2, harness.Send.Calls);
+            Assert.Equal(0, harness.Reply.Calls);
+        }
+        else
+        {
+            Assert.Equal(1, harness.Send.Calls);
+            Assert.Equal(TeamsActivityTypes.Typing, harness.Send.Activity!.Type);
+            Assert.Equal(1, harness.Reply.Calls);
+            Assert.Equal(GroupChatId, harness.Reply.ConversationId);
+            Assert.Equal("100", harness.Reply.ActivityId);
+        }
     }
 
     [Fact]

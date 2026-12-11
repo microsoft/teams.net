@@ -20,7 +20,7 @@ public sealed class PlanOptions
 
     /// <summary>
     /// The reply chain (thread) of a chat that <see cref="Plan.CompleteAsync(string, CancellationToken)"/> posts to, as <c>ctx.send</c> does.
-    /// Omit it when <see cref="ConversationId"/> already identifies the thread, as in a channel, or when the prompt is not inside a thread.
+    /// Omit it in a channel, where <see cref="ConversationId"/> already identifies the thread, or to post the completion at the top level.
     /// </summary>
     [JsonPropertyName("replyChain")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

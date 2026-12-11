@@ -174,7 +174,7 @@ public class TeamsStreamingWriterTests
 
         Assert.Equal(5, handler.Requests.Count);
         Assert.Equal(HttpMethod.Post, handler.Requests[4].Method);
-        Assert.Equal(conversation, handler.Requests[4].RequestUri!.AbsolutePath.TrimEnd('/'));
+        Assert.Equal(scope == "channel" ? conversation : chain, handler.Requests[4].RequestUri!.AbsolutePath.TrimEnd('/'));
         JsonNode completed = JsonNode.Parse(handler.RequestBodies[4])!;
         Assert.Equal("Standalone answer", completed["text"]!.GetValue<string>());
         Assert.Equal("100", completed["replyToId"]!.GetValue<string>());
