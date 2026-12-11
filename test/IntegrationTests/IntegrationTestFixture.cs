@@ -39,6 +39,12 @@ public class IntegrationTestFixture : IAsyncLifetime, IDisposable, ITestOutputHe
     /// The id of the chat of a personal conversation with the bot (<c>channelData.chat.id</c>), or null when not configured.
     /// </summary>
     public string? PersonalConversationId { get; }
+
+    /// <summary>
+    /// The id of an existing group chat with the bot (<c>channelData.chat.id</c>), or null when not configured.
+    /// </summary>
+    public string? GroupConversationId { get; }
+
     public AgenticIdentity? AgenticIdentity { get; }
 
     /// <summary>
@@ -104,6 +110,7 @@ public class IntegrationTestFixture : IAsyncLifetime, IDisposable, ITestOutputHe
         BotAppId = Env("AzureAd__ClientId");
         UserId2 = Environment.GetEnvironmentVariable("TEST_USER_ID_2");
         PersonalConversationId = Environment.GetEnvironmentVariable("TEST_PERSONALCONVERSATIONID");
+        GroupConversationId = Environment.GetEnvironmentVariable("TEST_GROUPCONVERSATIONID");
 
         string? agenticAppId = Environment.GetEnvironmentVariable("TEST_AGENTIC_APPID");
         string? agenticUserId = Environment.GetEnvironmentVariable("TEST_AGENTIC_USERID");

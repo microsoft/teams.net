@@ -16,7 +16,7 @@ namespace Microsoft.Teams.Apps;
 /// Persist the IDs (and <see cref="ReplyChain"/>, when set) and supply a service-scoped API client when reconstructing for delayed work.
 /// Targeted Plan scenarios are not supported. Plan activities use ordinary create routing, and
 /// <see cref="Completion"/> does not inherit targeting from the originating context.
-/// In a chat thread, <c>CompleteAsync</c> is posted to the reply chain like <c>ctx.send</c>.
+/// When <see cref="ReplyChain"/> is set, <c>CompleteAsync</c> is posted to that reply chain; <see cref="CreateFromContext"/> sets it in a chat thread or under a top-level chat message.
 /// Typing updates (start, update, stop, error) are sent to the conversation, as <c>ctx.send</c> does for typing activities.
 /// </remarks>
 [Experimental("ExperimentalTeamsPlan")]
@@ -68,8 +68,9 @@ public sealed class Plan
 
     /// <summary>Creates a standalone helper bound to the incoming activity's own ID.</summary>
     /// <remarks>
-    /// In a chat thread, a standalone <c>CompleteAsync</c> is posted to the reply chain, as <c>ctx.send</c> does.
-    /// Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+    /// In a chat, a standalone <c>CompleteAsync</c> is posted to the reply chain: it stays in an existing thread, or starts one under a top-level message.
+    /// Typing updates, completions in a channel, and targeted prompts use the conversation.
+    /// To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID and no reply chain.
     /// </remarks>
     public static Plan CreateFromContext<TActivity>(Context<TActivity> context) where TActivity : TeamsActivity
     {
@@ -78,7 +79,7 @@ public sealed class Plan
             ?? throw new ArgumentException("Activity must have a Conversation with an Id.", nameof(context));
         string replyToId = context.Activity.Id
             ?? throw new ArgumentException("Activity must have an Id.", nameof(context));
-        ReplyChainPlacement? placement = context.GetInboundReplyChainPlacement();
+        ReplyChainPlacement? placement = context.GetInboundReplyChainPlacement(useOriginAsRoot: true);
         PlanReplyChain? replyChain = placement is { InChannel: false } chat
             ? new PlanReplyChain { ChatOrChannelId = chat.ChatOrChannelId, ReplyChainId = chat.ReplyChainId }
             : null;

@@ -13,7 +13,8 @@ namespace Microsoft.Teams.Apps.Files;
 /// "Files" is a filter over the raw <c>ctx.Activity.Attachments</c> list.
 /// <list type="bullet">
 /// <item><description>Uploaded files arrive with <c>ContentType</c> set to <c>file.download.info</c> and file metadata rather than the attachment's bytes themselves.
-/// The metadata names where the bytes live: a pre-authorized <c>downloadUrl</c> when issued, otherwise a <c>contentUrl</c> resolvable by Graph.
+/// The metadata names where the bytes live: a <c>downloadUrl</c>, a <c>contentUrl</c> that locates the item so Graph can resolve it, or both.
+/// On an agentic user's turn a file is read through Graph via its <c>contentUrl</c>. On any other turn it is read from its <c>downloadUrl</c>, which is required.
 /// What matters is how the content arrived, not its MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.</description></item>
 /// <item><description>Images pasted inline into the message are included, with <see cref="IncomingFile.AttachmentStyle"/> set to <see cref="AttachmentStyle.InlineImage"/>.
 /// An inline image not hosted on the activity's service URL is skipped with a warning.
@@ -30,20 +31,23 @@ public sealed class FilesAccessor
     private readonly FileDownloader _downloader;
     private readonly GraphCredential? _credential;
     private readonly BotApiCredential? _botApiCredential;
+    private readonly SharePointCredential? _sharePointCredential;
 
     /// <summary>Initializes a new instance of the <see cref="FilesAccessor"/> class for the given inbound activity.</summary>
     /// <param name="activity">The inbound activity whose attachments are read.</param>
     /// <param name="logger">Logger used to leave a breadcrumb when a file attachment is skipped.</param>
     /// <param name="downloader">Opens byte streams for the files this accessor hands out.</param>
-    /// <param name="credential">Graph credential for the current actor, resolved at fetch time. Absent when the app has no Graph route, in which case an expired URL cannot be recovered.</param>
+    /// <param name="credential">Identity used to read files through Graph, resolved at fetch time. On an agentic user's turn files are always read this way.</param>
     /// <param name="botApiCredential">Bot API credential for reading inline images, resolved at fetch time.</param>
-    internal FilesAccessor(TeamsActivity activity, ILogger logger, FileDownloader downloader, GraphCredential? credential = null, BotApiCredential? botApiCredential = null)
+    /// <param name="sharePointCredential">SharePoint credential for a personal file's download URL, resolved at fetch time: the bot's on a bot turn, or the agentic app instance's own on an agentic app instance's turn. Absent on an agentic user's turn, or when the recipient has an agentic ID but no agentic app ID.</param>
+    internal FilesAccessor(TeamsActivity activity, ILogger logger, FileDownloader downloader, GraphCredential? credential = null, BotApiCredential? botApiCredential = null, SharePointCredential? sharePointCredential = null)
     {
         _activity = activity;
         _logger = logger;
         _downloader = downloader;
         _credential = credential;
         _botApiCredential = botApiCredential;
+        _sharePointCredential = sharePointCredential;
     }
 
     /// <summary>
@@ -224,17 +228,19 @@ public sealed class FilesAccessor
             return null;
         }
 
-        (FileDownloadInfo? content, bool declaresDownloadUrl) = AsFileDownloadInfo(attachment.Content);
+        FileDownloadInfo? content = AsFileDownloadInfo(attachment.Content);
         Uri? downloadUrl = content?.DownloadUrl;
         Uri? contentUrl = attachment.ContentUrl;
         string? name = attachment.Name;
 
-        // The Agentic User shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment rather than an agentic one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
-        bool isAgenticShape = content is not null && !declaresDownloadUrl;
-
-        // `downloadUrl` is fetched directly. A `contentUrl` without one is the agentic user case and resolves through Graph, only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope. The `downloadUrl` branch keeps its existing scope behavior.
+        // An agentic user's turn reads files through Graph via their `contentUrl`, so a file is listed only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope.
+        // Content that failed to parse is skipped: it is a broken attachment, and resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+        // Any other turn reads a file from its `downloadUrl`, so a file without one is skipped. That branch keeps its existing scope behavior.
+        bool agenticUserTurn = _credential?.Actor == FileActor.AgenticUser;
         bool hasLocator = downloadUrl is not null || contentUrl is not null;
-        bool canFetch = downloadUrl is not null || (FileDownloader.IsGraphRouteOpen(scope, _credential?.Actor) && isAgenticShape && contentUrl is not null);
+        bool canFetch = agenticUserTurn
+            ? content is not null && contentUrl is not null && FileDownloader.IsGraphRouteOpen(scope)
+            : downloadUrl is not null;
 
         if (!canFetch || string.IsNullOrEmpty(name))
         {
@@ -249,7 +255,7 @@ public sealed class FilesAccessor
             else
             {
                 _logger.LogDebug(
-                    "files: skipping file.download.info attachment at index {Index}; '{Scope}' scope files are not fetchable yet",
+                    "files: skipping file.download.info attachment at index {Index}; it has no URL this turn can read it from, or '{Scope}' scope files are not fetchable yet",
                     index,
                     scope.Value);
             }
@@ -267,40 +273,37 @@ public sealed class FilesAccessor
             ContentUrl = contentUrl,
             Raw = attachment,
             DownloadUrl = downloadUrl,
+            TenantId = content?.TenantId,
             Credential = _credential,
+            SharePointCredential = _sharePointCredential,
+            TeamsTurn = FilesCredential.IsTeamsChannel(_activity.ChannelId),
         };
     }
 
     /// <summary>
     /// Coerce an attachment's <c>Content</c> (already-typed, a <see cref="JsonElement"/> from the wire, or another object) into a <see cref="FileDownloadInfo"/>. Returns <c>null</c> on malformed content so the caller can skip it rather than throw.
-    /// <para><c>DeclaresDownloadUrl</c> reports whether the payload carried a <c>downloadUrl</c> at all, which a null <see cref="FileDownloadInfo.DownloadUrl"/> cannot express: one means the field was absent, as it is for an Agentic User, and the other means it was present but unusable. Only the first is a shape the Graph route serves.</para>
     /// </summary>
-    private static (FileDownloadInfo? Content, bool DeclaresDownloadUrl) AsFileDownloadInfo(object? content)
+    private static FileDownloadInfo? AsFileDownloadInfo(object? content)
     {
         try
         {
             return content switch
             {
-                null => (null, false),
-                FileDownloadInfo info => (info, info.DownloadUrl is not null),
-                JsonElement element => (DeserializeDroppingWrongTypedFields(element), DeclaresDownloadUrl(element)),
+                null => null,
+                FileDownloadInfo info => info,
+                JsonElement element => DeserializeDroppingWrongTypedFields(element),
                 _ => AsFileDownloadInfo(JsonSerializer.SerializeToElement(content)),
             };
         }
         catch (JsonException)
         {
-            return (null, false);
+            return null;
         }
     }
 
-    /// <summary>Whether the wire payload carried a <c>downloadUrl</c> property, regardless of whether its value was usable.</summary>
-    private static bool DeclaresDownloadUrl(JsonElement element)
-        => element.ValueKind == JsonValueKind.Object
-            && element.TryGetProperty("downloadUrl", out _);
-
     /// <summary>
     /// Deserialize a <see cref="FileDownloadInfo"/>, ignoring any property the wire sent with a non-string value.
-    /// <para>Every field on this payload is a string, so a wrong-typed one is malformed data rather than a shape to honour. Deserializing the object whole would throw on it and discard the rest, and <c>UniqueId</c> and <c>FileType</c> are metadata: losing a usable <c>DownloadUrl</c> alongside one of them routes a traditional bot's file through Graph, which then fails reporting a consent problem that was never the cause. Filtering rather than reading each property by hand keeps the model's own attribute mapping.</para>
+    /// <para>Every field on this payload is a string, so a wrong-typed one is malformed data rather than a shape to honour. Deserializing the object whole would throw on it and discard the rest, and <c>UniqueId</c> and <c>FileType</c> are metadata: losing a usable <c>DownloadUrl</c> alongside one of them would leave a bot's file with nothing to read it from. Filtering rather than reading each property by hand keeps the model's own attribute mapping.</para>
     /// </summary>
     private static FileDownloadInfo? DeserializeDroppingWrongTypedFields(JsonElement element)
     {

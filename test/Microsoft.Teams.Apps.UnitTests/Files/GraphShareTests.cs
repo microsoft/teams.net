@@ -112,7 +112,7 @@ public class GraphShareTests
     [Fact]
     public void BuildDriveItemContentUrl_RefusesAnHttpRoot_BecauseTheRequestCarriesABearer()
     {
-        // The download URL is already required to be https and carries no bearer. This one does, so it gets at least the same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
+        // The download URL is already required to be https. This one carries a Graph token, so it gets at least the same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
         InvalidOperationException error = Assert.Throws<InvalidOperationException>(
             () => GraphShare.BuildDriveItemContentUrl(new Uri("https://a.example/b"), new Uri("http://graph.microsoft.com")));
 

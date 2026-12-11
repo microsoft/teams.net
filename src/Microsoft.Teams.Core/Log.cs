@@ -121,4 +121,29 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 60, Level = LogLevel.Information, Message = "No ClientCredentials configured; treating ClientId '{ClientId}' as a User-Assigned Managed Identity. Bot Framework tokens will be acquired via the IMDS endpoint.")]
     public static partial void InferringUserAssignedManagedIdentity(this ILogger logger, string clientId);
+
+    // ── BotTokenProvider (SharePoint) ───────────────────────────────────
+
+    [LoggerMessage(EventId = 63, Level = LogLevel.Warning, Message = "A file download couldn't get a SharePoint token with {Credential}. Without one, only pre-authorized download URLs are fetched, and other downloads fail: {Reason}")]
+    public static partial void DownloadSentWithoutSharePointToken(this ILogger logger, string credential, string reason);
+
+    [LoggerMessage(EventId = 68, Level = LogLevel.Warning, Message = "GetAppTokenAsync returned a token issued for a client secret for a SharePoint scope. SharePoint doesn't support tokens issued for a client secret for file downloads. To download a file, use the file helpers on context.Files, which get the SharePoint token with a certificate, a federated identity credential or a managed identity.")]
+    public static partial void AppTokenIssuedForClientSecretForSharePoint(this ILogger logger);
+
+    // ── CredentialCheck (startup) ───────────────────────────────────────
+
+    [LoggerMessage(EventId = 64, Level = LogLevel.Debug, Message = "Using {Credential} for the bot's tokens.")]
+    public static partial void UsingCredential(this ILogger logger, string credential);
+
+    [LoggerMessage(EventId = 65, Level = LogLevel.Debug, Message = "Using {Credential} for file downloads.")]
+    public static partial void UsingSharePointCredential(this ILogger logger, string credential);
+
+    [LoggerMessage(EventId = 66, Level = LogLevel.Warning, Message = "There's no credential for file downloads, because SharePoint doesn't support tokens issued for a client secret for file downloads. Only pre-authorized download URLs are fetched, and other downloads fail. To fix this, {Fix}.")]
+    public static partial void NoSharePointCredential(this ILogger logger, string fix);
+
+    [LoggerMessage(EventId = 67, Level = LogLevel.Error, Message = "Couldn't load the certificate from {Setting}: {Reason}. Microsoft.Identity.Web skips it and uses the next credential in {SectionName}:ClientCredentials, if there is one.")]
+    public static partial void CertificateNotLoaded(this ILogger logger, string setting, string reason, string sectionName);
+
+    [LoggerMessage(EventId = 69, Level = LogLevel.Debug, Message = "Couldn't check the credentials in {SectionName}:ClientCredentials: {Reason}")]
+    public static partial void CredentialCheckFailed(this ILogger logger, string sectionName, string reason);
 }

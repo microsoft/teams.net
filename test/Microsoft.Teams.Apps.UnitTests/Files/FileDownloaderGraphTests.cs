@@ -10,12 +10,14 @@ using Microsoft.Teams.Apps.Schema;
 namespace Microsoft.Teams.Apps.UnitTests.Files;
 
 /// <summary>
-/// The Graph <c>/shares</c> fetch route, and what happens when a pre-authorized URL expires.
+/// The Graph <c>/shares</c> fetch route used on an agentic user's turn, the <c>downloadUrl</c> route used on any other turn, and what happens when a pre-authorized URL expires.
 /// </summary>
 public class FileDownloaderGraphTests
 {
     private static readonly Uri ContentUrl = new("https://contoso.sharepoint.com/personal/a/Documents/report.pdf");
-    private static readonly Uri DownloadUrl = new("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1");
+
+    // A pre-authorized URL, so a bot turn with no SharePoint credential still sends it.
+    private static readonly Uri DownloadUrl = new("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=" + PreAuthorizedGrants.Expired);
 
     /// <summary>Records every request the dispatcher makes, so the number of requests a route makes is observable rather than inferred.</summary>
     private sealed class RecordingHandler : HttpMessageHandler
@@ -74,19 +76,39 @@ public class FileDownloaderGraphTests
         GraphCredential? credential,
         bool priorFetchSucceeded = false,
         ConversationType? scope = null)
-        => downloader.OpenFileStreamAsync(
+        => downloader.OpenIncomingFileStreamAsync(
             scope ?? ConversationType.Personal,
             downloadUrl,
             contentUrl,
             contentType: null,
             priorFetchSucceeded,
             credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None);
+
+    private static Task<OpenedFileStream> OpenPublicAsync(
+        FileDownloader downloader,
+        Uri? downloadUrl,
+        Uri? contentUrl,
+        GraphCredential? credential,
+        ConversationType? scope = null)
+        => downloader.OpenFileStreamAsync(
+            scope ?? ConversationType.Personal,
+            downloadUrl,
+            contentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
             CancellationToken.None);
 
     // ==================== the Graph fetch route ====================
 
     [Fact]
-    public async Task ResolvesBytesThroughShares_WhenNoDownloadUrlIsPresent()
+    public async Task ResolvesBytesThroughShares_OnAnAgenticUsersTurn()
     {
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
@@ -102,7 +124,7 @@ public class FileDownloaderGraphTests
     {
         // The configured value is a host root and the version is appended here rather than by a Graph client, so a mismatch produces a 404 that reads like a missing item.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
-        GraphCredential sovereign = Credential(FileActor.App, "app-token", new Uri("https://graph.microsoft.us"));
+        GraphCredential sovereign = Credential(FileActor.AgenticUser, "agent-token", new Uri("https://graph.microsoft.us"));
 
         await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, sovereign);
 
@@ -110,9 +132,9 @@ public class FileDownloaderGraphTests
     }
 
     [Fact]
-    public async Task NeverSendsAuthorization_OnThePreAuthorizedPath_EvenWhenACredentialIsAvailable()
+    public async Task NeverSendsTheGraphToken_ToTheDownloadUrl_EvenWhenACredentialIsAvailable()
     {
-        // This URL carries its own credential and points at third-party storage, so a bot token must not ride along.
+        // This URL points at file storage, so the Graph token must not ride along.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, App(handler));
@@ -132,24 +154,14 @@ public class FileDownloaderGraphTests
     }
 
     [Fact]
-    public async Task ReportsNoGraphCredential_BeforeMakingAnyRequest_WhenNoCredentialExists()
-    {
-        RecordingHandler handler = new((HttpStatusCode.OK, null));
-
-        await Assert.ThrowsAsync<FileCredentialException>(() => OpenAsync(DownloaderFor(handler), null, ContentUrl, null));
-
-        Assert.Empty(handler.Calls);
-    }
-
-    [Fact]
     public async Task ReportsNoGraphCredential_BeforeMakingAnyRequest_WhenTheTokenResolvesEmpty()
     {
-        // The app has no consented Graph application permissions. Detectable without a round trip, so this surfaces as a named failure rather than an opaque Graph 401.
+        // The agentic user has no consented Graph permissions. Detectable without a round trip, so this surfaces as a named failure rather than an opaque Graph 401.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
-            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.App, null)));
-        Assert.Equal(FileActor.App, error.Actor);
+            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, null)));
+        Assert.Equal(FileActor.AgenticUser, error.Actor);
         Assert.Empty(handler.Calls);
     }
 
@@ -173,14 +185,14 @@ public class FileDownloaderGraphTests
     [Fact]
     public async Task ReportsNoGraphCredential_ForATokenCarryingNoRolesAndNoScopes_BeforeAnyRequest()
     {
-        // Verified against real Graph 2026-08-26: an app-only token with an empty `roles` claim returns 401 generalException/spException, which is indistinguishable on the wire from a genuine denial but has a completely different fix.
-        // Calling it accessDenied sends the developer to check file sharing when the real problem is that the app registration has no Graph permissions at all.
+        // Verified against real Graph 2026-08-26: a token with an empty `roles` claim returns 401 generalException/spException, which is indistinguishable on the wire from a genuine denial but has a completely different fix.
+        // Calling it accessDenied sends the developer to check file sharing when the real problem is that the identity has no Graph permissions at all.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
         string roleless = Jwt(new { aud = "https://graph.microsoft.com", roles = Array.Empty<string>() });
 
         FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
-            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.App, roleless)));
-        Assert.Equal(FileActor.App, error.Actor);
+            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, roleless)));
+        Assert.Equal(FileActor.AgenticUser, error.Actor);
         Assert.Empty(handler.Calls);
     }
 
@@ -216,7 +228,7 @@ public class FileDownloaderGraphTests
         RecordingHandler handler = new((HttpStatusCode.OK, null));
         string token = Jwt(new { roles = new[] { "Files.Read.All" } });
 
-        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.App, token));
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, token));
 
         Assert.Single(handler.Calls);
     }
@@ -238,7 +250,7 @@ public class FileDownloaderGraphTests
         // An unexpected token shape must not block a fetch that might have worked.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
-        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.App, "not-a-jwt"));
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, "not-a-jwt"));
 
         Assert.Single(handler.Calls);
     }
@@ -314,16 +326,123 @@ public class FileDownloaderGraphTests
         Assert.Empty(handler.Calls);
     }
 
-    [Fact]
-    public async Task KeepsTheScopeError_ForAFileCarryingADownloadUrl_EvenForAnAgenticUser()
+    /// <summary>
+    /// An agentic user's turn reads the file through Graph via its content URL, in every scope where the Graph route is open.
+    /// That is the only request it sends, and the bot's SharePoint token is never requested.
+    /// </summary>
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task ReadsThroughGraph_OnAnAgenticUsersTurn(string scope)
     {
-        // Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated outside `personal`.
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        List<string> sharePointScopes = [];
+        SharePointCredential sharePoint = new(
+            (sharePointScope, _, _) =>
+            {
+                sharePointScopes.Add(sharePointScope);
+                return Task.FromResult<string?>(FileDownloaderSharePointTests.SpToken);
+            },
+            "conversation-tenant");
+
+        await using OpenedFileStream opened = await DownloaderFor(handler).OpenIncomingFileStreamAsync(
+            new ConversationType(scope),
+            DownloadUrl,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            Agentic(handler),
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePoint,
+            "file-tenant",
+            teamsTurn: true,
+            CancellationToken.None);
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
+        Assert.Contains("agent-token", authorization, StringComparison.Ordinal);
+        Assert.Empty(sharePointScopes);
+    }
+
+    /// <summary>
+    /// A file with no content URL on an agentic user's turn fails with the same error in every scope the turn can read from, without a request, even when it has a download URL.
+    /// </summary>
+    [Theory]
+    [InlineData("personal", true)]
+    [InlineData("personal", false)]
+    [InlineData("groupChat", true)]
+    [InlineData("groupChat", false)]
+    [InlineData("channel", true)]
+    [InlineData("channel", false)]
+    public async Task FailsWithoutARequest_ForAFileWithNoContentUrl_OnAnAgenticUsersTurn(string scope, bool hasDownloadUrl)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => OpenAsync(DownloaderFor(handler), hasDownloadUrl ? DownloadUrl : null, null, Agentic(handler), scope: new ConversationType(scope)));
+
+        Assert.Equal("cannot download file: no content URL is available", error.Message);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReportsTheScope_ForAFileWithNoContentUrl_OnAnAgenticUsersTurn_InAnUnsupportedScope(bool hasDownloadUrl)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        ConversationType meeting = new("meeting");
+
+        FileScopeNotSupportedException error = await Assert.ThrowsAsync<FileScopeNotSupportedException>(
+            () => OpenAsync(DownloaderFor(handler), hasDownloadUrl ? DownloadUrl : null, null, Agentic(handler), scope: meeting));
+
+        Assert.Equal(meeting, error.Scope);
+        Assert.Empty(handler.Calls);
+    }
+
+    /// <summary>
+    /// On any other turn a file is read only from its download URL. One with just a content URL is not read through Graph, whatever credential the turn carries.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DoesNotReadThroughGraph_ForAFileWithOnlyAContentUrl_OnABotTurn(bool withAppCredential)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, withAppCredential ? App(handler) : null));
+
+        Assert.Equal("cannot download personal file: no download URL is available", error.Message);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Fact]
+    public async Task ReadsTheDownloadUrl_OnABotTurn()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, null);
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Equal(DownloadUrl, url);
+        Assert.Null(authorization);
+    }
+
+    [Theory]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task KeepsTheScopeError_ForAFileCarryingADownloadUrl_OnABotTurn(string scope)
+    {
+        // Graph is never substituted for a URL the platform supplied on a bot turn, and the pre-authorized route is unvalidated outside `personal`.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         FileScopeNotSupportedException error = await Assert.ThrowsAsync<FileScopeNotSupportedException>(
-            () => OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, Agentic(handler), scope: ConversationType.GroupChat));
+            () => OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, App(handler), scope: new ConversationType(scope)));
 
-        Assert.Equal(ConversationType.GroupChat, error.Scope);
+        Assert.Equal(new ConversationType(scope), error.Scope);
         Assert.Empty(handler.Calls);
     }
 
@@ -453,20 +572,15 @@ public class FileDownloaderGraphTests
     }
 
     [Fact]
-    public async Task PointsEachActorAtTheRemedyThatActuallyAppliesToIt()
+    public async Task PointsTheAgenticUserAtTheRemedyThatAppliesToIt()
     {
-        // An agent identity gets Graph scopes from its blueprint, so that arm links the agent permission model. The
-        // app arm deliberately has no doc link: no permission grant would change the outcome, so pointing at a
-        // permissions doc would advise a fix that does not work.
+        // An agentic user gets Graph scopes from its blueprint, so the error links the Agent ID permission model.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         FileCredentialException agentic = await Assert.ThrowsAsync<FileCredentialException>(
             () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, null)));
-        FileCredentialException app = await Assert.ThrowsAsync<FileCredentialException>(
-            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.App, null)));
 
         Assert.Contains("https://learn.microsoft.com/entra/agent-id/concept-inheritable-permissions", agentic.Message, StringComparison.Ordinal);
-        Assert.Contains("not supported via the SDK", app.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -478,5 +592,96 @@ public class FileDownloaderGraphTests
             () => OpenAsync(DownloaderFor(handler), DownloadUrl, null, App(handler), priorFetchSucceeded: true));
 
         Assert.Equal(FileUrlExpiredReason.Reread, error.Reason);
+    }
+
+    // ==================== the public overloads ====================
+
+    // These route on the URLs passed, as they always have, not on whose turn it is.
+
+    [Fact]
+    public async Task PublicOverload_ReadsAContentUrlThroughGraph_WithAnAppCredential_InPersonal()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, App(handler));
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
+        Assert.Equal("Bearer app-token", authorization);
+    }
+
+    [Fact]
+    public async Task PublicOverload_ReportsNoCredential_ForAContentUrlWithNoCredential_InPersonal()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await Assert.ThrowsAsync<FileCredentialException>(() => OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, null));
+
+        Assert.Empty(handler.Calls);
+    }
+
+    [Fact]
+    public async Task PublicOverload_ReadsTheDownloadUrl_WithAnAgenticCredential_InPersonal()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, Agentic(handler));
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Equal(DownloadUrl, url);
+        Assert.Null(authorization);
+    }
+
+    [Theory]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task PublicOverload_ReadsAContentUrlThroughGraph_WithAnAgenticCredential_InGroupChatAndChannel(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), new ConversationType(scope));
+
+        (_, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Equal("Bearer agent-token", authorization);
+    }
+
+    [Theory]
+    [InlineData("groupChat", true, true)]
+    [InlineData("groupChat", false, false)]
+    [InlineData("channel", true, true)]
+    [InlineData("channel", false, false)]
+    public async Task PublicOverload_KeepsTheScopeError_InGroupChatAndChannel(string scope, bool agentic, bool withDownloadUrl)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await Assert.ThrowsAsync<FileScopeNotSupportedException>(
+            () => OpenPublicAsync(DownloaderFor(handler), withDownloadUrl ? DownloadUrl : null, ContentUrl, agentic ? Agentic(handler) : App(handler), new ConversationType(scope)));
+
+        Assert.Empty(handler.Calls);
+    }
+
+    [Fact]
+    public async Task PublicOverload_ReportsNoDownloadUrl_ForAFileWithNoUrls_InPersonal()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => OpenPublicAsync(DownloaderFor(handler), null, null, Agentic(handler)));
+
+        Assert.Equal("cannot download personal file: no download URL is available", error.Message);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Fact]
+    public async Task PublicOverload_ReportsNoCredential_ForADownloadUrlThatIsNotPreAuthorized()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        FileSharePointTokenException error = await Assert.ThrowsAsync<FileSharePointTokenException>(
+            () => OpenPublicAsync(DownloaderFor(handler), new Uri("https://contoso.sharepoint.com/personal/a/file.txt"), null, App(handler)));
+
+        Assert.Equal(FileSharePointTokenReason.NoCredential, error.Reason);
+        Assert.Equal("cannot download file: this overload sends no SharePoint token; use IncomingFile.DownloadAsync", error.Message);
+        Assert.Empty(handler.Calls);
     }
 }

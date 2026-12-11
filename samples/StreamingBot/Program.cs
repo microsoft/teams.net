@@ -41,10 +41,20 @@ teamsApp.OnMessage(async (context, cancellationToken) =>
 
     string normalized = (context.Activity.Text ?? string.Empty).Replace("-", " ");
 
-    // "multi stream": reuse the same writer for a second streamed message after finalize.
+    if (normalized.Contains("concurrent streams", StringComparison.OrdinalIgnoreCase))
+    {
+        TeamsStreamingWriter matching = TeamsStreamingWriter.CreateFromContext(
+            context, new CreateStreamOptions { Placement = StreamPlacement.MatchLevel });
+        await RunConcurrentStreamsDemoAsync(writer, matching, webApp.Logger, cancellationToken);
+        return;
+    }
+
+    // Independent writers can use different placement and are finalized by the caller.
     if (normalized.Contains("multi stream", StringComparison.OrdinalIgnoreCase))
     {
-        await RunMultiStreamDemoAsync(writer, cancellationToken);
+        TeamsStreamingWriter matching = TeamsStreamingWriter.CreateFromContext(
+            context, new CreateStreamOptions { Placement = StreamPlacement.MatchLevel });
+        await RunMultiStreamDemoAsync(writer, matching, cancellationToken);
         return;
     }
 
@@ -139,20 +149,20 @@ static async Task RunCannedResponseAsync(TeamsStreamingWriter writer, Cancellati
     await writer.FinalizeResponseAsync(cancellationToken: cancellationToken);
 }
 
-static async Task RunMultiStreamDemoAsync(TeamsStreamingWriter writer, CancellationToken cancellationToken)
+static async Task RunMultiStreamDemoAsync(TeamsStreamingWriter writer, TeamsStreamingWriter matching, CancellationToken cancellationToken)
 {
     string[] firstStreamMessages =
     [
         "[stream 1] Starting the first streamed response. ",
-        "[stream 1] This is using the default writer instance. ",
-        "[stream 1] Next the handler will finalize the current streamed message.",
+        "[stream 1] Created streams use thread placement by default. ",
+        "[stream 1] The handler explicitly finalizes this stream before starting the next one.",
     ];
 
     string[] secondStreamMessages =
     [
-        "[stream 2] Reusing the writer after finalize reopens the stream. ",
-        "[stream 2] This should render after stream 1's final Adaptive Card message. ",
-        "[stream 2] The handler finalizes this stream at the end.",
+        "[stream 2] This independent stream uses MatchLevel placement. ",
+        "[stream 2] In a chat this stays at the user's level; in a channel both streams stay in the post's thread. ",
+        "[stream 2] The handler explicitly finalizes this stream too.",
     ];
 
     // Stream 1: informative placeholder, streamed text chunks, then an Adaptive Card
@@ -175,17 +185,55 @@ static async Task RunMultiStreamDemoAsync(TeamsStreamingWriter writer, Cancellat
 
     await Task.Delay(2000, cancellationToken);
 
-    // Stream 2: reuse the same writer after finalize — the informative update reopens the stream.
-    await writer.SendInformativeUpdateAsync("Starting stream 2...", cancellationToken);
+    // Stream 2 uses an independent writer with match-level placement.
+    await matching.SendInformativeUpdateAsync("Starting stream 2...", cancellationToken);
     await Task.Delay(1000, cancellationToken);
 
     foreach (string message in secondStreamMessages)
     {
         await Task.Delay(500, cancellationToken);
-        await writer.AppendResponseAsync(message, cancellationToken);
+        await matching.AppendResponseAsync(message, cancellationToken);
     }
 
-    await writer.FinalizeResponseAsync(cancellationToken: cancellationToken);
+    await matching.FinalizeResponseAsync(cancellationToken: cancellationToken);
+}
+
+static async Task RunConcurrentStreamsDemoAsync(TeamsStreamingWriter writer, TeamsStreamingWriter matching, ILogger logger, CancellationToken cancellationToken)
+{
+    await Task.WhenAll(
+        writer.SendInformativeUpdateAsync("Default stream: preparing a response...", cancellationToken),
+        matching.SendInformativeUpdateAsync("Match-level stream: preparing a response...", cancellationToken));
+
+    await Task.Delay(1000, cancellationToken);
+    await Task.WhenAll(
+        writer.AppendResponseAsync("Default stream: first part. ", cancellationToken),
+        matching.AppendResponseAsync("Match-level stream: first part. ", cancellationToken));
+
+    await Task.Delay(1000, cancellationToken);
+    MessageActivityInput defaultFinal = new MessageActivityInput()
+        .WithText("Default stream: first part. Final part.")
+        .AddAttachment(CreateSimpleCard("Default stream card"));
+    MessageActivityInput matchingFinal = new MessageActivityInput()
+        .WithText("Match-level stream: first part. Final part.")
+        .AddAttachment(CreateSimpleCard("Match-level stream card"));
+
+    // Finals are spaced because the service can throttle simultaneous finalization in one conversation.
+    try
+    {
+        await writer.FinalizeResponseAsync(defaultFinal, cancellationToken);
+    }
+    finally
+    {
+        await Task.Delay(1000, CancellationToken.None);
+        try
+        {
+            await matching.FinalizeResponseAsync(matchingFinal, CancellationToken.None);
+        }
+        catch (Exception error)
+        {
+            logger.LogError(error, "Failed to finalize the match-level stream.");
+        }
+    }
 }
 
 static async Task RunExtendedMarkdownDemoAsync(TeamsStreamingWriter writer, CancellationToken cancellationToken)
@@ -214,10 +262,10 @@ static async Task RunExtendedMarkdownDemoAsync(TeamsStreamingWriter writer, Canc
     await writer.FinalizeResponseAsync(cancellationToken: cancellationToken);
 }
 
-static TeamsAttachment CreateSimpleCard()
+static TeamsAttachment CreateSimpleCard(string title = "Simple Adaptive Card")
 {
     AdaptiveCard card = new([
-        new TextBlock("Simple Adaptive Card")
+        new TextBlock(title)
         {
             Weight = TextWeight.Bolder,
             Size = TextSize.Large,

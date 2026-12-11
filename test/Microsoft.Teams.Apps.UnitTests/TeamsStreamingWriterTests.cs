@@ -3,8 +3,11 @@
 
 using System.Net;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Teams.Apps.Clients;
 using Microsoft.Teams.Apps.Schema;
 using Microsoft.Teams.Apps.Schema.Entities;
 using Microsoft.Teams.Core;
@@ -22,6 +25,8 @@ public class TeamsStreamingWriterTests
         public List<string> RequestBodies { get; } = [];
         public List<HttpRequestMessage> Requests { get; } = [];
         public HttpRequestException? NextException { get; set; }
+        public Task? ResponseDelay { get; set; }
+        public Func<HttpRequestMessage, HttpResponseMessage?>? ResponseOverride { get; set; }
 
         public void EnqueueResponse(string jsonBody, HttpStatusCode statusCode = HttpStatusCode.OK)
             => _responses.Enqueue(new HttpResponseMessage(statusCode)
@@ -43,9 +48,12 @@ public class TeamsStreamingWriterTests
                 throw exception;
             }
 
-            return _responses.Count > 0
+            HttpResponseMessage response = ResponseOverride?.Invoke(request) ?? (_responses.Count > 0
                 ? _responses.Dequeue()
-                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"default-id\"}") };
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"id\":\"default-id\"}") });
+            if (ResponseDelay is { } delay)
+                await delay.WaitAsync(cancellationToken);
+            return response;
         }
     }
 
@@ -54,7 +62,7 @@ public class TeamsStreamingWriterTests
         Type = TeamsActivityTypes.Message,
         ServiceUrl = new Uri("https://smba.trafficmanager.net/amer/"),
         ChannelId = "msteams",
-        Conversation = TeamsConversation.FromConversation(new Conversation { Id = "conv-123" }),
+        Conversation = new TeamsConversation { Id = "conv-123", ConversationType = new ConversationType("personal") },
         From = TeamsChannelAccount.FromChannelAccount(new ChannelAccount { Id = "user-123", Name = "User" }),
         Recipient = TeamsChannelAccount.FromChannelAccount(new ChannelAccount { Id = "bot-123", Name = "Bot" })
     };
@@ -67,9 +75,149 @@ public class TeamsStreamingWriterTests
         return (writer, handler);
     }
 
+    private static Context<TeamsActivity> CreateContext(HttpClient http, TeamsActivity activity, ReplyMode replyMode)
+    {
+        ConversationClient client = new(http, NullLogger<ConversationClient>.Instance);
+        UserTokenClient token = new(http, new ConfigurationBuilder().Build(), NullLogger<UserTokenClient>.Instance);
+        TeamsBotApplication app = new(new ApiClient(http, client, token), new HttpContextAccessor(),
+            NullLogger<TeamsBotApplication>.Instance, new TeamsBotApplicationOptions { AppId = "test-app-id", ReplyMode = replyMode });
+        return new Context<TeamsActivity>(app, activity);
+    }
+
     private static readonly ReplyChainPlacement Placement = new("19:chat@thread.v2", "root-1");
     private const string ReplyChainUrlPart = "/v3/conversations/19%3Achat%40thread.v2/replyChains/root-1";
     private const string ConversationUrlPart = "/v3/conversations/conv-123/activities";
+
+    [Theory]
+    [InlineData("personal", false)]
+    [InlineData("personal", true)]
+    [InlineData("groupChat", false)]
+    [InlineData("groupChat", true)]
+    [InlineData("channel", false)]
+    public async Task ContextFactory_CreatesIndependentWritersWithFixedPlacementAndCallerOwnedFinalization(string scope, bool concurrent)
+    {
+        FakeHttpMessageHandler handler = new();
+        using HttpClient http = new(handler);
+        TeamsActivity activity = CreateIdentityReferenceActivity(agentic: true);
+        activity.Id = "100";
+        activity.Conversation!.ConversationType = new ConversationType(scope);
+        activity.ChannelData = new TeamsChannelData
+        {
+            Chat = new ChatInfo("19:chat@thread.v2", null),
+            Channel = new TeamsChannel { Id = "19:chan@thread.tacv2" },
+            ReplyChain = new ReplyChainInfo("100")
+        };
+        Context<TeamsActivity> context = CreateContext(http, activity, ReplyMode.Quote);
+        Plan standalone = Plan.CreateFromContext(context);
+        TeamsStreamingWriter threaded = TeamsStreamingWriter.CreateFromContext(context);
+        TeamsStreamingWriter matched = TeamsStreamingWriter.CreateFromContext(context, new() { Placement = StreamPlacement.MatchLevel });
+        Assert.NotSame(threaded, matched);
+        Assert.NotSame(threaded, TeamsStreamingWriter.CreateFromContext(context, null));
+        Assert.Empty(handler.Requests);
+        activity.ChannelData.ReplyChain = new ReplyChainInfo("200");
+        handler.EnqueueResponse("""{"id":"thread-stream"}""", HttpStatusCode.Created);
+        handler.EnqueueResponse("""{"id":"match-stream"}""", HttpStatusCode.Created);
+        handler.EnqueueResponse("", HttpStatusCode.Accepted);
+        handler.EnqueueResponse("", HttpStatusCode.Accepted);
+
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.ResponseDelay = concurrent ? release.Task : null;
+        Task threadWrite = threaded.AppendResponseAsync("Thread answer");
+        if (!concurrent)
+            await threadWrite;
+        Task matchWrite = matched.AppendResponseAsync("Match answer");
+        if (concurrent)
+        {
+            try
+            {
+                Assert.Equal(2, handler.Requests.Count);
+                Assert.False(threadWrite.IsCompleted);
+                Assert.False(matchWrite.IsCompleted);
+            }
+            finally
+            {
+                release.SetResult();
+            }
+        }
+        await Task.WhenAll(threadWrite, matchWrite);
+        handler.ResponseDelay = null;
+        Assert.Equal(2, handler.Requests.Count);
+        await threaded.FinalizeResponseAsync(standalone.Completion());
+        Assert.Equal(3, handler.Requests.Count);
+        await matched.FinalizeResponseAsync();
+        Assert.Equal(4, handler.Requests.Count);
+
+        string chain = "/amer/v3/conversations/" + (scope == "channel" ? "19%3Achan%40thread.tacv2" : "19%3Achat%40thread.v2") + "/replyChains/100";
+        string conversation = "/amer" + ConversationUrlPart;
+        Assert.Equal(new[] { chain, scope == "channel" ? chain : conversation,
+            scope == "channel" ? conversation : chain, conversation },
+            handler.Requests.Select(request => request.RequestUri!.AbsolutePath.TrimEnd('/')));
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            AssertRequestIdentity(request, agentic: true);
+        });
+        for (int i = 0; i < handler.RequestBodies.Count; i++)
+        {
+            JsonNode body = JsonNode.Parse(handler.RequestBodies[i])!;
+            JsonNode info = Assert.Single(body["entities"]!.AsArray(), entity => entity!["type"]!.GetValue<string>() == "streaminfo")!;
+            Assert.Equal(i % 2 == 0 ? "Thread answer" : "Match answer", body["text"]!.GetValue<string>());
+            Assert.Equal("100", body["replyToId"]!.GetValue<string>());
+            Assert.Equal(i < 2 ? "streaming" : "final", info["streamType"]!.GetValue<string>());
+            Assert.Equal(i < 2 ? null : i == 2 ? "thread-stream" : "match-stream", info["streamId"]?.GetValue<string>());
+        }
+        JsonNode streamedFinal = JsonNode.Parse(handler.RequestBodies[2])!;
+        JsonNode planInfo = Assert.Single(streamedFinal["entities"]!.AsArray(), entity => entity!["type"]!.GetValue<string>() == "planInfo")!;
+        Assert.Equal("complete", planInfo["planType"]!.GetValue<string>());
+
+        await standalone.CompleteAsync("Standalone answer");
+
+        Assert.Equal(5, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Post, handler.Requests[4].Method);
+        Assert.Equal(scope == "channel" ? conversation : chain, handler.Requests[4].RequestUri!.AbsolutePath.TrimEnd('/'));
+        JsonNode completed = JsonNode.Parse(handler.RequestBodies[4])!;
+        Assert.Equal("Standalone answer", completed["text"]!.GetValue<string>());
+        Assert.Equal("100", completed["replyToId"]!.GetValue<string>());
+        Assert.DoesNotContain("streaminfo", completed.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("personal", ReplyMode.Quote)]
+    [InlineData("personal", ReplyMode.Thread)]
+    [InlineData("groupChat", ReplyMode.Quote)]
+    [InlineData("groupChat", ReplyMode.Thread)]
+    public async Task ContextFactory_DefaultFirstReplyChainRequest_WhenForbidden_ThrowsWithoutFallback(string scope, ReplyMode replyMode)
+    {
+        const string message = "Reply chain not supported in this conversation";
+        const string chain = "/amer/v3/conversations/19%3Achat%40thread.v2/replyChains/100";
+        FakeHttpMessageHandler handler = new()
+        {
+            ResponseOverride = request => request.RequestUri!.AbsolutePath == chain
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("""{"error":{"message":"Reply chain not supported in this conversation"}}""")
+                }
+                : null
+        };
+        using HttpClient http = new(handler);
+        TeamsActivity activity = CreateReferenceActivity();
+        activity.Id = "100";
+        activity.Conversation!.ConversationType = new ConversationType(scope);
+        activity.ChannelData = new TeamsChannelData { Chat = new ChatInfo("19:chat@thread.v2", null), ReplyChain = new ReplyChainInfo("100") };
+        TeamsStreamingWriter writer = TeamsStreamingWriter.CreateFromContext(CreateContext(http, activity, replyMode));
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => writer.AppendResponseAsync("Answer"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        HttpRequestMessage request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.Equal(chain, request.RequestUri!.AbsolutePath);
+        JsonNode body = JsonNode.Parse(Assert.Single(handler.RequestBodies))!;
+        JsonNode info = Assert.Single(body["entities"]!.AsArray())!;
+        Assert.Equal("streaming", info["streamType"]!.GetValue<string>());
+        Assert.Null(info["streamId"]);
+    }
 
     private sealed class CapturingLogger : ILogger
     {
@@ -751,10 +899,12 @@ public class TeamsStreamingWriterTests
         Assert.Single(handler.Requests);
     }
 
-    [Fact]
-    public async Task FinalizeAsync_AfterStreamingTimeout_UpdatesOriginalMessageInPlace()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinalizeAsync_AfterStreamingTimeout_UpdatesOriginalMessageInPlace(bool placed)
     {
-        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter();
+        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(replyChain: placed ? Placement : null);
 
         // Informative send assigns the streamId that the in-place update will target.
         handler.EnqueueResponse("{\"id\":\"stream-1\"}");
@@ -775,6 +925,8 @@ public class TeamsStreamingWriterTests
         HttpRequestMessage lastRequest = handler.Requests.Last();
         Assert.Equal(HttpMethod.Put, lastRequest.Method);
         Assert.EndsWith("/activities/stream-1", lastRequest.RequestUri!.AbsolutePath);
+        Assert.All(handler.Requests.Take(2), request =>
+            Assert.Contains(placed ? ReplyChainUrlPart : ConversationUrlPart, request.RequestUri!.OriginalString, StringComparison.Ordinal));
 
         string lastBody = handler.RequestBodies.Last();
         Assert.Contains("Final answer", lastBody);
@@ -782,10 +934,12 @@ public class TeamsStreamingWriterTests
         Assert.DoesNotContain("streaminfo", lastBody);
     }
 
-    [Fact]
-    public async Task FinalizeAsync_WhenFinalSendTimesOut_FallsBackToInPlaceUpdate()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinalizeAsync_WhenFinalSendTimesOut_FallsBackToInPlaceUpdate(bool placed)
     {
-        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter();
+        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(replyChain: placed ? Placement : null);
 
         // First chunk streams fine and assigns the streamId.
         handler.EnqueueResponse("{\"id\":\"stream-1\"}");
@@ -803,7 +957,10 @@ public class TeamsStreamingWriterTests
         HttpRequestMessage lastRequest = handler.Requests.Last();
         Assert.Equal(HttpMethod.Put, lastRequest.Method);
         Assert.EndsWith("/activities/stream-1", lastRequest.RequestUri!.AbsolutePath);
+        Assert.All(handler.Requests.Take(2), request =>
+            Assert.Contains(placed ? ReplyChainUrlPart : ConversationUrlPart, request.RequestUri!.OriginalString, StringComparison.Ordinal));
         Assert.Contains("Buffered answer", handler.RequestBodies.Last());
+        Assert.DoesNotContain("streaminfo", handler.RequestBodies.Last());
     }
 
     [Theory]
@@ -854,16 +1011,18 @@ public class TeamsStreamingWriterTests
 
         Assert.Equal(2, handler.Requests.Count);
         Assert.Contains(ReplyChainUrlPart, handler.Requests[0].RequestUri!.OriginalString, StringComparison.Ordinal);
-        Assert.Contains(ConversationUrlPart, handler.Requests[1].RequestUri!.OriginalString, StringComparison.Ordinal);
+        Assert.Contains(ReplyChainUrlPart, handler.Requests[1].RequestUri!.OriginalString, StringComparison.Ordinal);
         Assert.All(handler.Requests, request => AssertRequestIdentity(request, agentic));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task PlanCompletion_TimeoutNeverUsesPutOrStripsCallerMetadata(bool timeoutOnFinal)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PlanCompletion_TimeoutNeverUsesPutOrStripsCallerMetadata(bool timeoutOnFinal, bool placed)
     {
-        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter();
+        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(replyChain: placed ? Placement : null);
         handler.EnqueueResponse("""{"id":"stream-id"}""");
         if (timeoutOnFinal)
             await writer.AppendResponseAsync("Answer");
@@ -1144,22 +1303,80 @@ public class TeamsStreamingWriterTests
         Assert.Contains("\"streamType\": \"informative\"", handler.RequestBodies[0]);
     }
 
-    [Fact]
-    public async Task LaterChunksAndTheFinalMessage_WithPlacement_AreUnchanged()
+    [Theory]
+    [InlineData("personal", false)]
+    [InlineData("personal", true)]
+    [InlineData("groupChat", false)]
+    [InlineData("groupChat", true)]
+    [InlineData("channel", true)]
+    [InlineData("unplaced", true)]
+    [InlineData("untyped", false)]
+    public async Task StreamRequests_UseTheExpectedRouteAndKeepTheInitialIdAndFinalMetadata(string scope, bool informativeFirst)
     {
-        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(replyChain: Placement);
+        TeamsActivity reference = CreateReferenceActivity();
+        reference.Id = "inbound-activity-id";
+        reference.Conversation!.ConversationType = scope == "untyped" ? null : new ConversationType(scope == "unplaced" ? "personal" : scope);
+        ReplyChainPlacement? placement = scope switch
+        {
+            "unplaced" => null,
+            "channel" => ChannelPlacement,
+            _ => Placement
+        };
+        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(reference, placement);
+        TeamsAttachment card = TeamsAttachment.CreateBuilder()
+            .WithContentType(AttachmentContentType.AdaptiveCard)
+            .WithContent(new JsonObject { ["type"] = "AdaptiveCard", ["version"] = "1.5" })
+            .Build();
+        MessageActivityInput final = new MessageActivityInput()
+            .AddAttachment(card)
+            .AddEntity(new PlanInfoEntity { PlanType = PlanTypes.Complete });
+        string before = final.ToJson();
 
-        handler.EnqueueResponse("{\"id\":\"stream-1\"}");
-        await writer.SendInformativeUpdateAsync("Thinking…");
+        handler.EnqueueResponse("""{"id":"stream-1"}""", HttpStatusCode.Created);
+        for (int i = 0; i < (informativeFirst ? 3 : 2); i++)
+            handler.EnqueueResponse("", HttpStatusCode.Accepted);
+
+        if (informativeFirst)
+            await writer.SendInformativeUpdateAsync("Thinking");
         await writer.AppendResponseAsync("Hello");
-        await writer.FinalizeResponseAsync();
+        await Task.Delay(600);
+        await writer.AppendResponseAsync(", world");
+        await writer.FinalizeResponseAsync(final);
+        await writer.FinalizeResponseAsync(final);
 
-        Assert.Equal(3, handler.Requests.Count);
-        Assert.Contains(ReplyChainUrlPart, handler.Requests[0].RequestUri!.OriginalString, StringComparison.Ordinal);
-        Assert.Contains(ConversationUrlPart, handler.Requests[1].RequestUri!.OriginalString, StringComparison.Ordinal);
-        Assert.Contains(ConversationUrlPart, handler.Requests[2].RequestUri!.OriginalString, StringComparison.Ordinal);
-        Assert.Contains("\"streamId\": \"stream-1\"", handler.RequestBodies[1]);
-        Assert.Contains("\"streamType\": \"final\"", handler.RequestBodies[2]);
+        Assert.Equal(informativeFirst ? 4 : 3, handler.Requests.Count);
+        for (int i = 0; i < handler.Requests.Count; i++)
+        {
+            string path = scope == "unplaced" || ((scope == "channel" || scope == "untyped") && i > 0)
+                ? ConversationUrlPart
+                : scope == "channel" ? ChannelReplyChainUrlPart : ReplyChainUrlPart;
+            Assert.Equal(HttpMethod.Post, handler.Requests[i].Method);
+            Assert.Equal("/amer" + path, handler.Requests[i].RequestUri!.AbsolutePath.TrimEnd('/'));
+            JsonNode body = JsonNode.Parse(handler.RequestBodies[i])!;
+            JsonNode info = body["entities"]!.AsArray().Single(entity => entity!["type"]!.GetValue<string>() == "streaminfo")!;
+            Assert.Equal(i == 0 ? null : "stream-1", info["streamId"]?.GetValue<string>());
+            Assert.Equal("inbound-activity-id", body["replyToId"]!.GetValue<string>());
+            bool isFinal = i == handler.Requests.Count - 1;
+            Assert.Equal(isFinal ? "message" : "typing", body["type"]!.GetValue<string>());
+            Assert.Equal(isFinal ? "final" : i == 0 && informativeFirst ? "informative" : "streaming",
+                info["streamType"]!.GetValue<string>());
+            if (!isFinal)
+            {
+                Assert.DoesNotContain("planInfo", body.ToJsonString());
+                Assert.True(body["attachments"] is null || body["attachments"]!.AsArray().Count == 0);
+            }
+        }
+
+        JsonNode finalBody = JsonNode.Parse(handler.RequestBodies.Last())!;
+        Assert.Equal("Hello, world", finalBody["text"]!.GetValue<string>());
+        Assert.NotNull(finalBody["attachments"]);
+        JsonNode attachment = Assert.Single(finalBody["attachments"]!.AsArray())!;
+        Assert.Equal("application/vnd.microsoft.card.adaptive", attachment["contentType"]!.GetValue<string>());
+        Assert.Equal("AdaptiveCard", attachment["content"]!["type"]!.GetValue<string>());
+        Assert.Equal("1.5", attachment["content"]!["version"]!.GetValue<string>());
+        JsonNode plan = Assert.Single(finalBody["entities"]!.AsArray(), entity => entity!["type"]!.GetValue<string>() == "planInfo")!;
+        Assert.Equal("complete", plan["planType"]!.GetValue<string>());
+        Assert.Equal(before, final.ToJson());
     }
 
     [Fact]
@@ -1173,7 +1390,7 @@ public class TeamsStreamingWriterTests
 
         Assert.Equal(3, handler.Requests.Count);
         Assert.Contains(ReplyChainUrlPart, handler.Requests[0].RequestUri!.OriginalString, StringComparison.Ordinal);
-        Assert.Contains(ConversationUrlPart, handler.Requests[1].RequestUri!.OriginalString, StringComparison.Ordinal);
+        Assert.Contains(ReplyChainUrlPart, handler.Requests[1].RequestUri!.OriginalString, StringComparison.Ordinal);
         Assert.Contains(ReplyChainUrlPart, handler.Requests[2].RequestUri!.OriginalString, StringComparison.Ordinal);
     }
 
@@ -1208,6 +1425,38 @@ public class TeamsStreamingWriterTests
         Assert.Single(handler.Requests);
     }
 
+    [Theory]
+    [InlineData(false, HttpStatusCode.BadRequest)]
+    [InlineData(false, HttpStatusCode.Forbidden)]
+    [InlineData(false, HttpStatusCode.NotFound)]
+    [InlineData(true, HttpStatusCode.BadRequest)]
+    [InlineData(true, HttpStatusCode.Forbidden)]
+    [InlineData(true, HttpStatusCode.NotFound)]
+    public async Task LaterChatRequest_WhenRejected_PropagatesWithoutFallingBack(bool final, HttpStatusCode statusCode)
+    {
+        (TeamsStreamingWriter writer, FakeHttpMessageHandler handler) = CreateWriter(
+            replyChain: new ReplyChainPlacement("19:chat@thread.v2", "1680000000000"));
+        handler.EnqueueResponse("""{"id":"stream-1"}""", HttpStatusCode.Created);
+        await writer.SendInformativeUpdateAsync("Thinking");
+        handler.EnqueueResponse("""{"error":{"message":"Request rejected"}}""", statusCode);
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => final
+            ? writer.FinalizeResponseAsync(new MessageActivityInput().WithText("Answer"))
+            : writer.AppendResponseAsync("Answer"));
+
+        Assert.Equal(statusCode, error.StatusCode);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/amer/v3/conversations/19%3Achat%40thread.v2/replyChains/1680000000000", request.RequestUri!.AbsolutePath);
+        });
+        JsonNode body = JsonNode.Parse(handler.RequestBodies[1])!;
+        JsonNode info = Assert.Single(body["entities"]!.AsArray())!;
+        Assert.Equal("stream-1", info["streamId"]!.GetValue<string>());
+        Assert.Equal(final ? "final" : "streaming", info["streamType"]!.GetValue<string>());
+    }
+
     private static readonly ReplyChainPlacement ChannelPlacement = new("19:chan@thread.tacv2", "1680000000000", InChannel: true);
     private const string ChannelReplyChainUrlPart = "/v3/conversations/19%3Achan%40thread.tacv2/replyChains/1680000000000";
 
@@ -1233,6 +1482,8 @@ public class TeamsStreamingWriterTests
 
         handler.EnqueueResponse("{}", HttpStatusCode.NotFound);
         handler.EnqueueResponse("{\"id\":\"stream-1\"}");
+        handler.EnqueueResponse("", HttpStatusCode.Accepted);
+        handler.EnqueueResponse("", HttpStatusCode.Accepted);
         await writer.SendInformativeUpdateAsync("Thinking…");
         await writer.AppendResponseAsync("Hello");
         await writer.FinalizeResponseAsync();

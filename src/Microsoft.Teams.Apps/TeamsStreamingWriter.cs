@@ -52,6 +52,8 @@ namespace Microsoft.Teams.Apps;
 ///     await writer.FinalizeResponseAsync();
 /// </code>
 ///
+/// The caller awaits <see cref="FinalizeResponseAsync"/> to finish each response; the SDK does not finalize writers when a handler returns.
+/// A started response that is never finalized is left to the Teams service's streaming timeout.
 /// The writer is reusable: appending or sending an informative update after
 /// <see cref="FinalizeResponseAsync"/> reopens the stream on the same instance and starts a new
 /// streamed message. Finalizing is idempotent until the next append/informative update.
@@ -66,8 +68,8 @@ namespace Microsoft.Teams.Apps;
 /// HTTP 409 with error code PlanConflict throws <see cref="PlanConflictException"/> without retry;
 /// a rejected Plan completion also retires the failed cycle.
 ///
-/// When the writer is created from a context whose inbound activity is placed in a reply chain (thread),
-/// the first chunk of each streamed message is posted into that reply chain, so the stream starts in the thread.
+/// When the writer is created from a context whose inbound activity is placed in a reply chain (thread), every chat-thread stream request, or the first channel stream request, is posted into that reply chain.
+/// When the inbound activity has no conversation type, only the first request is posted into the reply chain.
 /// All requests use the bot app ID and agentic identity derived from the inbound activity's recipient.
 /// </remarks>
 public sealed class TeamsStreamingWriter
@@ -89,6 +91,11 @@ public sealed class TeamsStreamingWriter
     private bool _timedOut;
     private readonly System.Text.StringBuilder _accumulated = new();
     private DateTime _lastChunkSent = DateTime.MinValue;
+
+    // Chunks and the final share this route check so they stay in the same place: the first request, and every chat-thread request, is sent as a new message.
+    // A reference without a conversation type sends only the first request through the reply chain.
+    private bool UsesNewMessageRoute => _streamId is null
+        || (_replyChain is { InChannel: false } && _reference.Conversation?.ConversationType is { } type && type != ConversationTypes.Channel);
     // The most recent streamed chunk's text format (set by AppendResponseAsync with a
     // MessageActivityInput carrying a TextFormat). Applied to subsequent streamed chunks and
     // used as the final message's default format unless the caller sets one explicitly.
@@ -117,16 +124,42 @@ public sealed class TeamsStreamingWriter
 
     /// <summary>
     /// Creates a <see cref="TeamsStreamingWriter"/> bound to the given context.
-    /// The first message of the stream goes to the reply chain (thread) where <see cref="Context{TActivity}.SendAsync(MessageActivityInput, CancellationToken)"/> would place a response.
-    /// In a chat the stream starts in the thread when the inbound activity is in a thread, and at top level otherwise.
+    /// This overload uses thread placement independently of the app's reply mode.
+    /// In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
+    /// The overload accepting <see cref="CreateStreamOptions"/> supports <see cref="StreamPlacement.MatchLevel"/> to keep the inbound level instead.
     /// In a channel the stream starts in the reply chain of the inbound message.
     /// In a channel, when the service answers HTTP 404 to the reply chain call and the reply chain id is a plain non-zero number, the first message is sent to the inbound conversation instead.
     /// An inbound activity without <c>channelData.replyChain.id</c> is not placed in a reply chain.
     /// </summary>
+#pragma warning disable ExperimentalTeamsThreading // the stable overload uses the default thread placement
     public static TeamsStreamingWriter CreateFromContext<TActivity>(Context<TActivity> context) where TActivity : TeamsActivity
+        => CreateFromContext(context, null);
+#pragma warning restore ExperimentalTeamsThreading
+
+    /// <summary>
+    /// Creates an independent writer with per-stream placement, bound to the given context.
+    /// </summary>
+    /// <param name="context">The inbound activity context.</param>
+    /// <param name="options">Placement options for this writer; null options or a null placement select <see cref="StreamPlacement.Thread"/>.</param>
+    /// <returns>A separate writer whose sends and finalization are managed by the caller.</returns>
+    /// <remarks>
+    /// Placement uses the existing inbound thread eligibility rules and does not read the app's reply mode.
+    /// Channels stay in the inbound message's thread; an activity without the required thread identifiers keeps its existing placement.
+    /// This API is in preview and may change in the future. Diagnostic: ExperimentalTeamsThreading
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">The context is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The supplied placement is unsupported.</exception>
+    [System.Diagnostics.CodeAnalysis.Experimental("ExperimentalTeamsThreading")]
+    public static TeamsStreamingWriter CreateFromContext<TActivity>(Context<TActivity> context, CreateStreamOptions? options) where TActivity : TeamsActivity
     {
         ArgumentNullException.ThrowIfNull(context);
-        ReplyChainPlacement? placement = context.GetInboundReplyChainPlacement();
+        StreamPlacement requestedPlacement = options?.Placement ?? StreamPlacement.Thread;
+        if (requestedPlacement is not (StreamPlacement.MatchLevel or StreamPlacement.Thread))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), requestedPlacement, "Unsupported stream placement.");
+        }
+
+        ReplyChainPlacement? placement = context.GetInboundReplyChainPlacement(useOriginAsRoot: requestedPlacement == StreamPlacement.Thread);
         return new TeamsStreamingWriter(context.TeamsBotApplication.ConversationClient, context.Activity, context.TeamsBotApplication.Logger, placement is null ? null : new TeamsStreamingWriterOptions(placement));
     }
 
@@ -288,7 +321,7 @@ public sealed class TeamsStreamingWriter
 
         try
         {
-            if (_streamId is null)
+            if (UsesNewMessageRoute)
             {
                 await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
@@ -323,13 +356,13 @@ public sealed class TeamsStreamingWriter
     /// <summary>
     /// Sends a streaming chunk, recording a service timeout for finalization.
     /// Other errors propagate.
-    /// The first chunk of a streamed message goes through the reply chain (thread) when the writer has a placement.
+    /// Every chat-thread stream request, or the first channel stream request, goes through the reply chain (thread) when the writer has a placement.
     /// </summary>
     private async Task<SendActivityResponse?> TrySendChunkAsync(TeamsActivityInput activity, CancellationToken cancellationToken)
     {
         try
         {
-            if (_streamId is null)
+            if (UsesNewMessageRoute)
             {
                 return await SendNewMessageAsync(activity, cancellationToken).ConfigureAwait(false);
             }
@@ -423,7 +456,7 @@ public sealed class TeamsStreamingWriter
     }
 
     /// <summary>
-    /// Sends a message that does not update an existing streamed message.
+    /// Sends stream requests, including content updates and final messages.
     /// It goes through the reply chain (thread) when the writer has a placement, and to the conversation otherwise.
     /// In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number, it is sent to the conversation instead, once.
     /// Any other failure propagates.

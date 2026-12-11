@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -9,6 +10,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
@@ -17,9 +19,8 @@ using Microsoft.Teams.Core.Schema;
 namespace Microsoft.Teams.Apps.UnitTests.Files;
 
 /// <summary>
-/// Transport invariants for the file download request. A download URL embeds its own
-/// <c>tempauth</c> credential and points at a third-party storage host, so the request must not carry bot
-/// credentials: attaching one can get the request rejected and sends the credential to a host with no business
+/// Transport invariants for the file download request. The client's own token is for the Bot API and must not reach
+/// file storage: attaching it can get the request rejected and sends the credential to a host with no business
 /// seeing it.
 /// <para><b>Where the invariant actually lives.</b> <see cref="FileDownloader"/> does not strip anything. It issues a
 /// plain GET and inherits whatever its <see cref="HttpClient"/> carries, because <see cref="HttpClient"/> merges
@@ -27,10 +28,11 @@ namespace Microsoft.Teams.Apps.UnitTests.Files;
 /// <c>AddHttpClient&lt;FileDownloader&gt;()</c> adds no credential of its own, and the <c>AddBotHttpClient</c> call above it,
 /// which is what attaches bot authentication, is deliberately not applied to it.</para>
 /// <para>These tests assert the invariant at the level that holds it, the DI container, rather than at a level that would require changing the shipped downloader.</para>
-/// <para>This matters now that the downloader has a Graph path that <em>does</em> authenticate. One path attaches a
-/// credential and the other must not, so "nobody has configured one" is no longer the whole guarantee: the Graph
-/// branch sets <c>Authorization</c> on its own request, never on the client, and the tests below assert both halves
-/// against the shipped registration.</para>
+/// <para>This matters now that the downloader has paths that <em>do</em> authenticate: Graph, and a personal download
+/// sent the bot's SharePoint token. So "nobody has configured one" is no longer the whole guarantee: each of those paths
+/// sets <c>Authorization</c> on its own request, never on the client. The tests below check both halves against the
+/// shipped registration: the client adds no credential, and the Graph path authenticates without leaving its header on
+/// the client.</para>
 /// </summary>
 public class FileDownloaderTransportTests
 {
@@ -51,6 +53,39 @@ public class FileDownloaderTransportTests
             {
                 Content = new ByteArrayContent(Encoding.UTF8.GetBytes("bytes")),
             });
+        }
+    }
+
+    /// <summary>Keeps every formatted log message, scope and exception, at every level and from every category.</summary>
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(Messages);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(ConcurrentQueue<string> messages) : ILogger
+        {
+            // Scopes are kept too, so a value logged in one is caught.
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                messages.Enqueue(state.ToString() ?? string.Empty);
+                return null;
+            }
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                messages.Enqueue(formatter(state, exception));
+                if (exception is not null)
+                {
+                    messages.Enqueue(exception.ToString());
+                }
+            }
         }
     }
 
@@ -78,7 +113,10 @@ public class FileDownloaderTransportTests
     /// <para>Every other piece of the shipped registration, including any handler or default header it configures,
     /// is left intact, so what the recorder sees is what a real download would send.</para>
     /// </summary>
-    private static ServiceProvider BuildAppContainer(HttpMessageHandler handler, Action<HttpClientFactoryOptions>? extraConfig = null)
+    private static ServiceProvider BuildAppContainer(
+        HttpMessageHandler handler,
+        Action<HttpClientFactoryOptions>? extraConfig = null,
+        ILoggerProvider? logs = null)
     {
         ServiceCollection services = new();
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
@@ -88,7 +126,14 @@ public class FileDownloaderTransportTests
                 ["AzureAd:TenantId"] = "files-transport-tenant-id",
             })
             .Build());
-        services.AddLogging();
+        services.AddLogging(builder =>
+        {
+            if (logs is not null)
+            {
+                builder.AddProvider(logs);
+                builder.SetMinimumLevel(LogLevel.Trace);
+            }
+        });
         services.AddTeamsBotApplication();
 
         // The name AddHttpClient<FileDownloader>() registers its options under.
@@ -363,6 +408,26 @@ public class FileDownloaderTransportTests
         Assert.True(hasRedirectHandler);
         HttpClientHandler primary = Assert.IsType<HttpClientHandler>(handler);
         Assert.False(primary.AllowAutoRedirect);
+    }
+
+    /// <summary>
+    /// The client's header values are redacted in its logs, because its requests can carry the bot's SharePoint token, a
+    /// Graph token, or the Bot API token for inline images. .NET 8 logs them at Trace unless the client redacts them.
+    /// </summary>
+    [Fact]
+    public async Task DiRegisteredClient_RedactsItsHeaderValuesInItsLogs()
+    {
+        CapturingLoggerProvider logs = new();
+        using ServiceProvider provider = BuildAppContainer(new RecordingHandler(), logs: logs);
+        HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
+        using HttpRequestMessage request = new(HttpMethod.Get, new Uri(DownloadUrl));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
+
+        using HttpResponseMessage response = await client.SendAsync(request);
+
+        // The header name is still logged, so this fails if the header logging stops running rather than redacting.
+        Assert.Contains(logs.Messages, message => message.Contains("Authorization", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("test-credential", StringComparison.Ordinal));
     }
 
     /// <summary>The container the hosting extensions build, with every registration left as shipped, primary handler included.</summary>

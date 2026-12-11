@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -153,6 +154,10 @@ public static class AddBotApplicationExtensions
     /// <see cref="ManagedIdentityOptions"/>) appends an additional configure delegate per call. Those
     /// delegates are idempotent against the same <see cref="BotConfig"/>, so re-running them produces
     /// the same options state.
+    /// <para>Each section also gets a second named entry, <c>{SectionName}.SharePoint</c>, bound from the same
+    /// section but without its client secrets. SharePoint doesn't support tokens issued for a client secret for file downloads, so
+    /// SharePoint tokens are acquired with it and come from the certificate, federated identity credential
+    /// or managed identity instead.</para>
     /// </remarks>
     public static IServiceCollection EnsureMsalServices(this IServiceCollection services, BotConfig botConfig)
     {
@@ -160,6 +165,9 @@ public static class AddBotApplicationExtensions
                 .AddTokenAcquisition(true)
                 .AddDistributedTokenCaches()
                 .AddAgentIdentities();
+
+        // Microsoft.Identity.Web reads only PFX files from a Path credential. This reads PEM files too, and hands anything else back to it.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ICredentialSourceLoader, PathCertificateLoader>(_ => new PathCertificateLoader()));
 
         ArgumentNullException.ThrowIfNull(botConfig);
         ArgumentNullException.ThrowIfNull(botConfig.MsalConfigurationSection);
@@ -171,30 +179,39 @@ public static class AddBotApplicationExtensions
         services.TryAddKeyedSingleton(botConfig.SectionName, (sp, _) => new BotTokenProvider(
             sp.GetRequiredService<IAuthorizationHeaderProvider>(),
             botConfig.SectionName,
-            sp.GetService<IOptionsMonitor<ManagedIdentityOptions>>()));
+            sp.GetService<IOptionsMonitor<ManagedIdentityOptions>>())
+        {
+            ApplicationOptions = sp.GetService<IOptionsMonitor<MicrosoftIdentityApplicationOptions>>(),
+            Logger = sp.GetService<ILoggerFactory>()?.CreateLogger<BotTokenProvider>() ?? NullLogger<BotTokenProvider>.Instance,
+            CredentialCheck = sp.GetKeyedService<CredentialCheck>(botConfig.SectionName),
+        });
 
         if (!string.IsNullOrWhiteSpace(botConfig.ClientId))
         {
-            services.Configure<MicrosoftIdentityApplicationOptions>(botConfig.SectionName, options =>
+            string sharePointOptionsName = BotTokenProvider.SharePointOptionsName(botConfig.SectionName);
+
+            services.Configure<MicrosoftIdentityApplicationOptions>(botConfig.SectionName, options => BindMsalOptions(options, botConfig));
+
+            services.Configure<MicrosoftIdentityApplicationOptions>(sharePointOptionsName, options =>
             {
-                botConfig.MsalConfigurationSection.Bind(options);
-
-                // Default Instance when only TenantId is configured.
-                if (string.IsNullOrEmpty(options.Instance) && !string.IsNullOrEmpty(options.TenantId))
-                {
-                    options.Instance = "https://login.microsoftonline.com/";
-                }
-
-                // MicrosoftEntraApplicationOptions.Authority is a computed property that
-                // returns Instance/TenantId/v2.0 when _authority is null.  MergedOptions
-                // then sees Authority alongside Instance+TenantId and emits a warning
-                // (event 500).  Setting Authority to empty prevents the computed value
-                // from propagating while Instance+TenantId remain available for MSAL.
-                if (!string.IsNullOrEmpty(options.Instance) && !string.IsNullOrEmpty(options.TenantId))
-                {
-                    options.Authority = string.Empty;
-                }
+                BindMsalOptions(options, botConfig);
+                options.ClientCredentials = options.ClientCredentials?
+                    .Where(credential => credential.CredentialType != CredentialType.Secret)
+                    .ToList();
             });
+
+            // Checks the section's credentials when the host starts, and logs which ones the bot uses.
+            // Added once per section: this runs for each client registered against it, and AddHostedService only tells services apart by type.
+            if (!services.Any(d => d.IsKeyedService && d.ServiceType == typeof(CredentialCheck) && Equals(d.ServiceKey, botConfig.SectionName)))
+            {
+                services.AddKeyedSingleton(botConfig.SectionName, (sp, _) => new CredentialCheck(
+                    botConfig,
+                    sp.GetRequiredService<IOptionsMonitor<MicrosoftIdentityApplicationOptions>>(),
+                    sp.GetService<IOptionsMonitor<ManagedIdentityOptions>>(),
+                    sp.GetRequiredService<ICredentialsLoader>(),
+                    sp.GetService<ILoggerFactory>()?.CreateLogger<BotTokenProvider>() ?? NullLogger<BotTokenProvider>.Instance));
+                services.AddSingleton<IHostedService>(sp => sp.GetRequiredKeyedService<CredentialCheck>(botConfig.SectionName));
+            }
 
             // No ClientCredentials in the configured section implies pure User-Assigned Managed Identity:
             // the bot's ClientId is the UMI's clientId (as in ABS bots with the UserAssignedMSI app type).
@@ -207,9 +224,34 @@ public static class AddBotApplicationExtensions
                 {
                     options.UserAssignedClientId = botConfig.ClientId;
                 });
+                services.Configure<ManagedIdentityOptions>(sharePointOptionsName, options =>
+                {
+                    options.UserAssignedClientId = botConfig.ClientId;
+                });
             }
         }
         return services;
+    }
+
+    private static void BindMsalOptions(MicrosoftIdentityApplicationOptions options, BotConfig botConfig)
+    {
+        botConfig.MsalConfigurationSection!.Bind(options);
+
+        // Default Instance when only TenantId is configured.
+        if (string.IsNullOrEmpty(options.Instance) && !string.IsNullOrEmpty(options.TenantId))
+        {
+            options.Instance = "https://login.microsoftonline.com/";
+        }
+
+        // MicrosoftEntraApplicationOptions.Authority is a computed property that
+        // returns Instance/TenantId/v2.0 when _authority is null.  MergedOptions
+        // then sees Authority alongside Instance+TenantId and emits a warning
+        // (event 500).  Setting Authority to empty prevents the computed value
+        // from propagating while Instance+TenantId remain available for MSAL.
+        if (!string.IsNullOrEmpty(options.Instance) && !string.IsNullOrEmpty(options.TenantId))
+        {
+            options.Authority = string.Empty;
+        }
     }
 
     /// <summary>

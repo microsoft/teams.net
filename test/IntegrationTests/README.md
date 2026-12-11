@@ -70,6 +70,8 @@ Place your `.runsettings` files in the `.runsettings/` directory (gitignored).
   <!-- Chat id (channelData.chat.id) of a personal conversation with the bot.
        Read only by the Threading tests, which skip when it is unset. -->
   <TEST_PERSONALCONVERSATIONID>19:...</TEST_PERSONALCONVERSATIONID>
+  <!-- Chat id of an existing group with the bot or configured agentic user; group streaming cases skip when unset. -->
+  <TEST_GROUPCONVERSATIONID>19:...</TEST_GROUPCONVERSATIONID>
   <!-- ID of a Purview sensitivity label published in the tenant; SensitivityLabels tests skip when unset -->
   <TEST_SENSITIVITYLABELID>defa4170-...</TEST_SENSITIVITYLABELID>
 </EnvironmentVariables>
@@ -91,6 +93,11 @@ dotnet test IntegrationTests/IntegrationTests.csproj \
 dotnet test IntegrationTests/IntegrationTests.csproj \
   --settings IntegrationTests/.runsettings/botid-prod.runsettings \
   --filter "Category!=Diagnostic"
+
+# Streaming service sequences only, on a ring that serves streaming reply chains
+dotnet test IntegrationTests/IntegrationTests.csproj \
+  --settings IntegrationTests/.runsettings/botid-canary.runsettings \
+  --filter "FullyQualifiedName~ThreadingTests.StreamSequence_RetainsServerIdThroughFinalCard"
 
 # With TRX output for CI
 dotnet test IntegrationTests/IntegrationTests.csproj \
@@ -120,11 +127,46 @@ The tenant enforces a call quota that a single full run already approaches. Runn
 | `Client` | 1 | ForServiceUrl scoped client |
 | `Diagnostic` | 13 | Conversation creation matrix |
 | `ErrorHandling` | 3 | Error cases (compat layer) |
-| `Files` | 9 | Pasted inline images and file download (`context.Files`), offline and against Graph |
+| `Files` | 24 | Pasted inline images and file download (`context.Files`), offline and against Graph |
 | `SensitivityLabels` | 3 | Send with message and citation sensitivity labels |
-| `Threading` | 6 | Reply inside a reply chain (thread), personal and channel. Needs a ring that serves `replyChains` (canary). The personal cases skip when `TEST_PERSONALCONVERSATIONID` is unset |
+| `Threading` | 20 | Reply inside a reply chain (thread), personal and channel, including a reply that quotes its root, a typing activity, a targeted reply (channel only) and a reply under a deleted root, plain and (personal only) quoting it. They send what each reply mode produces, a quoted reply for the default `Combined` and a plain one for `Thread`, without setting a mode, because `ReplyAsync` applies it before sending. Includes six streaming cases across personal/group chats and channels. Needs a ring that serves `replyChains` and streaming (canary). Personal/group cases skip when their optional chat setting is unset |
 
-> These account for 86 of the suite's 90 tests; the remaining 4 (the HtmlWidget tests) carry no `Category` trait. A filter naming a category that does not exist prints `No test matches the given testcase filter` and **exits 0**, so a typo looks exactly like a clean pass.
+Streaming cases edit the final message to check addressability; they verify service acceptance, not Teams client thread membership or card placement.
+
+> Not every test carries a `Category` trait. A filter naming a category that does not exist prints `No test matches the given testcase filter` and **exits 0**, so a typo looks exactly like a clean pass.
+
+### Files tests
+
+`FilesGraphIntegrationTests` checks which route a file is read through. An agentic user's turn reads it through Graph in personal, group chat, and channel scope, both through the downloader and through `ctx.Files`, and never fetches the download URL. An agentic user's turn with no agentic user ID fails before any request. The same agentic app instance with no user reads like a bot, so it doesn't list a file that has only a `contentUrl`. A bot's turn doesn't list a file with only a `contentUrl`, and a bot's expired download URL fails without reaching Graph. The agentic user's `ctx.Files` read skips unless `BotFramework__GraphBaseUrl` names the same Graph host as `TEST_GRAPH_BASEURL`; both default to `https://graph.microsoft.com`. On a bot turn the download URL is sent with the bot's SharePoint token, so a bot turn's file is never read through Graph.
+
+The `Files` classes need different things:
+
+- `FilesIntegrationTests` fetches Graph URLs that stand in for a file's download URL. Most send no token. The expiry tests send a placeholder token, so Graph returns a real 401, and check that the URL's expiry picks between `FileUrlExpiredException` and `FileAccessException`. Graph ignores the query parameter that makes a URL pre-authorized, so no SharePoint site, file, or real token is needed. The class gets DI from `IntegrationTestFixture`, so it still needs the full runsettings and a live conversation. These aren't Teams download URLs, so a pass doesn't show that end-to-end file receive works.
+- `FilesGraphIntegrationTests` reads a file through Graph `/shares` as an agentic user, the way the SDK does on an agentic user's turn. Its agentic cases need `TEST_AGENTIC_APPID`, `TEST_AGENTIC_USERID`, and `AzureAd__ClientId`. They also need either a write scope on the agentic token, so the fixture can seed a file, or `TEST_FILE_CONTENT_URL` set to a file already shared with the agent. `TEST_GRAPH_DRIVE_ID` and `TEST_GRAPH_BASEURL` are optional. There are 10 agentic test cases, and without an Agentic User all 10 skip. `BotTurn_FileWithOnlyAContentUrl_IsNotListed` needs none of this and always runs.
+- The last two tests in `FilesGraphIntegrationTests` run a bot turn through `ctx.Files` on an app with no SharePoint credential, so they need no agentic user. A download URL that isn't pre-authorized stops with `FileSharePointTokenException` before anything is sent, and a pre-authorized download URL is still fetched, without a token. Graph's `$metadata` stands in for the pre-authorized URL and a `.invalid` host for the other, so no SharePoint site, file, or token is needed. They skip only when the app has a SharePoint credential: a certificate or federated identity credential entry in `AzureAd__ClientCredentials`, or `AzureAd__ClientId` with no entries, which the SDK reads as managed identity. The runsettings files configure only a client secret, so they run with all four.
+- `FilesSharePointTokenIntegrationTests` checks that on a bot turn whose app has a certificate or federated identity credential, a download URL that needs the bot's token is sent with the bot's SharePoint token. The token is real: `ctx.Files` picks the app's SharePoint credential, and the download helper requests the token for `https://{host}/.default` in the conversation's tenant. The test decodes the token itself and checks that its audience is SharePoint and that `tid` is the tenant. The download request never leaves the process: a stand-in handler answers it, so no SharePoint site or file is needed. It skips unless all of these are set, so it skips with the four runsettings files:
+
+  ```xml
+  <!-- An https SharePoint root in the bot's tenant -->
+  <TEST_SHAREPOINT_ROOT>https://contoso.sharepoint.com</TEST_SHAREPOINT_ROOT>
+  <!-- The ID (a GUID) of the tenant that owns that root -->
+  <AzureAd__TenantId>YOUR_TENANT_ID</AzureAd__TenantId>
+  <AzureAd__ClientId>YOUR_CLIENT_ID</AzureAd__ClientId>
+  <!-- A certificate. Index 1 keeps the client secret at index 0. -->
+  <AzureAd__ClientCredentials__1__SourceType>StoreWithThumbprint</AzureAd__ClientCredentials__1__SourceType>
+  <AzureAd__ClientCredentials__1__CertificateStorePath>CurrentUser/My</AzureAd__ClientCredentials__1__CertificateStorePath>
+  <AzureAd__ClientCredentials__1__CertificateThumbprint>YOUR_THUMBPRINT</AzureAd__ClientCredentials__1__CertificateThumbprint>
+  <!-- Or a federated identity credential from a managed identity, in place of the certificate:
+  <AzureAd__ClientCredentials__1__SourceType>SignedAssertionFromManagedIdentity</AzureAd__ClientCredentials__1__SourceType>
+  <AzureAd__ClientCredentials__1__ManagedIdentityClientId>YOUR_MANAGED_IDENTITY_CLIENT_ID</AzureAd__ClientCredentials__1__ManagedIdentityClientId>
+  -->
+  ```
+
+  With these settings the app has a SharePoint credential, so the two bot-turn tests in `FilesGraphIntegrationTests` skip.
+
+  Its second test runs an agentic app instance's turn the same way and checks that the download URL is sent with the agentic app instance's own SharePoint token: `aud` is SharePoint, `tid` is the tenant, and `appid` is the agentic app instance, not the bot. It needs only a client secret, so it needs `TEST_SHAREPOINT_ROOT`, `TEST_AGENTIC_APPID`, `AzureAd__TenantId`, `AzureAd__ClientId` and any entry in `AzureAd__ClientCredentials`, and skips without them.
+
+  Its third test runs a turn that isn't from Teams and checks that a download URL that isn't pre-authorized stops with `FileSharePointTokenException` and reason `UnexpectedActivity` before anything is sent. It needs only `AzureAd__ClientId`.
 
 ## Troubleshooting
 
@@ -144,11 +186,15 @@ The tenant enforces a call quota that a single full run already approaches. Runn
 
 - **`IntegrationTestFixture`** — Shared xUnit fixture that configures DI, acquires auth tokens, and caches conversation members (to avoid 429 throttling).
 - Tests use `IClassFixture<IntegrationTestFixture>` so auth + member lookup happens once per test class.
+- **`GraphFilesFixture`** — Fixture for `FilesGraphIntegrationTests` only. It acquires an agentic user's Graph token and seeds or finds a file, and makes no Teams API calls. It never throws: when it can't prepare, it records why and the tests skip.
+- **`FilesSharePointTokenIntegrationTests`** — Uses no fixture. It builds its own app only once its settings are present, so it can skip before anything is configured.
 - Parallelization is disabled (`xunit.runner.json`) since tests share the same conversation.
 
 ## Known Limitations
 
-- **Expected skips**: tests are skipped by design via `Skip.If` guards (paged members and reactions on canary, widgets off canary, personal-chat threading without `TEST_PERSONALCONVERSATIONID`, Files without Graph access, `SensitivityLabels` without `TEST_SENSITIVITYLABELID`). Skips are not failures. The suite lists 90 tests, and the number skipped depends on the tenant and ring, so a correctly provisioned tenant should report 0 failed.
+- **Expected skips**: tests are skipped by design via `Skip.If` guards (paged members and reactions on canary, widgets off canary, personal/group-chat threading without their configured chat IDs, Files without Graph access, `SensitivityLabels` without `TEST_SENSITIVITYLABELID`). Skips are not failures. The suite lists 122 tests, and the number skipped depends on the tenant and ring, so a correctly provisioned tenant should report 0 failed.
+
+  [Files tests](#files-tests) says when each `Files` class skips. With an agentic user configured, `FilesGraphIntegrationTests` also skips 9 of its 10 agentic cases when its fixture gets a Graph token but can't seed or find a file, and all 10 when it gets no token. When the token carries no `Files.*` or `Sites.*` scope, the one that's left, `AgenticUser_GraphToken_CarriesAFileCapableScope`, fails rather than skips, so a blueprint with no Graph file permission shows up as a failure.
 - **Agentic identity**: Targeted activities, paged members, and reactions return 500/404 with agentic identity. These are service-side limitations pending investigation.
 - **Group chat creation**: Bot-only identity cannot create group chats with `IsGroup=true` + multiple members via the conversations API.
 - **User token tests**: `SignIn` and `Users` token tests are skipped when agentic identity is configured (not supported).

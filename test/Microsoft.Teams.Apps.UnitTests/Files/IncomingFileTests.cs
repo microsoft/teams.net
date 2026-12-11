@@ -11,7 +11,8 @@ namespace Microsoft.Teams.Apps.UnitTests.Files;
 
 public class IncomingFileTests
 {
-    private const string DownloadUrl = "https://download.example/notes.txt?tempauth=abc";
+    // Already expired, so a 401 or 403 reads as an expired URL.
+    private const string DownloadUrl = "https://download.example/notes.txt?tempauth=" + PreAuthorizedGrants.Expired;
 
     // Hands back the enqueued responses in call order and records the URLs it saw.
     private sealed class SequenceHttpMessageHandler : HttpMessageHandler
@@ -271,8 +272,13 @@ public class IncomingFileTests
         SequenceHttpMessageHandler handler = new SequenceHttpMessageHandler().Enqueue(Status(HttpStatusCode.InternalServerError, "Server Error"));
         IncomingFile file = PersonalFile(handler);
 
-        HttpRequestException ex = await Assert.ThrowsAsync<HttpRequestException>(() => file.DownloadAsync());
-        Assert.Contains("failed to download file: 500", ex.Message);
+        FileDownloadException ex = await Assert.ThrowsAsync<FileDownloadException>(() => file.DownloadAsync());
+
+        // Still an HttpRequestException with its status, as the release threw, so an existing catch keeps matching.
+        Assert.IsAssignableFrom<HttpRequestException>(ex);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+        Assert.Equal(FileDownloadReason.Failed, ex.Reason);
+        Assert.Equal("cannot download file: the request failed (status 500).", ex.Message);
     }
 
     [Fact]
