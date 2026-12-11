@@ -18,7 +18,7 @@ dotnet run --project samples/PlanBot/PlanBot.csproj
 | `error` | Start a lookup, update it to an error step, then explicitly report the plan error |
 | `proactive` | Return from the handler, reconstruct from saved IDs after 10 seconds, update steps, and complete later |
 
-`complete-stream` passes `plan.Completion()` to `writer.FinalizeResponseAsync(...)`. When using a plan, start the plan first and skip informative updates.
+`complete-stream` passes `plan.Completion()` to `writer.FinalizeResponseAsync(...)`. When using a plan with streaming, start the plan first and skip informative updates.
 The helper only builds prompt-bound completion metadata; `plan.CompleteAsync(...)` instead sends a final message directly.
 
 The delayed example keeps an authenticated, service-scoped client in memory and serializes
