@@ -69,6 +69,7 @@ namespace Microsoft.Teams.Apps;
 /// a rejected Plan completion also retires the failed cycle.
 ///
 /// When the writer is created from a context whose inbound activity is placed in a reply chain (thread), every chat-thread stream request, or the first channel stream request, is posted into that reply chain.
+/// When the inbound activity has no conversation type, only the first request is posted into the reply chain.
 /// All requests use the bot app ID and agentic identity derived from the inbound activity's recipient.
 /// </remarks>
 public sealed class TeamsStreamingWriter
