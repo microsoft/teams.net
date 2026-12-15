@@ -355,6 +355,45 @@ public class FileDownloaderGraphTests
         Assert.EndsWith(" (service said: itemNotFound: The resource could not be found.)", error.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>A Graph 401 or 403 carries the service's error code from a JSON body, and none from any other body.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "application/json", "itemNotFound")]
+    [InlineData(HttpStatusCode.Unauthorized, "application/json", "itemNotFound")]
+    [InlineData(HttpStatusCode.Forbidden, "text/plain", null)]
+    public async Task CarriesTheErrorCode_OnARefusedGraphRead(HttpStatusCode status, string mediaType, string? errorCode)
+    {
+        string body = mediaType == "application/json" ? GraphErrorBody : "denied";
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(status, body, mediaType: mediaType)));
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(downloader, null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal((int)status, error.Status);
+        Assert.Equal(errorCode, error.ErrorCode);
+    }
+
+    /// <summary>A caller who cancels just as a refused read's error body finishes reading gets the cancellation, not an access error.</summary>
+    [Fact]
+    public async Task SurfacesTheCallersCancel_WhenItLandsAsARefusedReadsBodyFinishes()
+    {
+        using CancellationTokenSource cancel = new();
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.Forbidden, null, bodyStream: () => new CancelAtEndStream(cancel, GraphErrorBody))));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloader.OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            Credential(FileActor.AgenticUser, "agent-token"),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+    }
+
     /// <summary>A body that isn't a Graph error envelope is kept as text, with no error code.</summary>
     [Fact]
     public async Task KeepsANonJsonBodyAsDetails_WithNoErrorCode_OnAnAgenticUsersGraphRead()
@@ -545,6 +584,48 @@ public class FileDownloaderGraphTests
         Assert.Equal(401, error.Status);
         Assert.Equal(FileActor.AgenticUser, error.Actor);
         Assert.Equal("unauthenticated: Pre-authenticated URLs are disabled.", error.Details);
+        Assert.Equal("unauthenticated", error.ErrorCode);
+    }
+
+    /// <summary>A <c>contentUrl</c> read refused by the host Graph redirected to says so too.</summary>
+    [Fact]
+    public async Task SaysTheRedirectWasRefused_OnAContentUrlRead()
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com" ? RedirectTo("https://contoso.sharepoint.com/download") : Unauthorized());
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal(RedirectRefused, error.Message);
+    }
+
+    /// <summary>A 403 from the host Graph redirected to keeps the access guidance: only a 401 there means the redirect was refused.</summary>
+    [Fact]
+    public async Task KeepsTheAccessGuidance_OnA403FromAnotherHost()
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com"
+            ? RedirectTo("https://contoso.sharepoint.com/download")
+            : new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"accessDenied","message":"Access denied."}}""") });
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.DoesNotContain("redirect to SharePoint was refused", error.Message, StringComparison.Ordinal);
+        Assert.Equal(403, error.Status);
+        Assert.Equal("accessDenied", error.ErrorCode);
+    }
+
+    /// <summary>A refused sharing link read's message holds neither the link nor its encoded form.</summary>
+    [Fact]
+    public async Task KeepsTheLinkOutOfARefusedLinkReadsMessage()
+    {
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.Forbidden, GraphErrorBody)));
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(downloader, SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.DoesNotContain(SharingLink.OriginalString, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(SharingLink.OriginalString), error.Message, StringComparison.Ordinal);
     }
 
     /// <summary>An app credential's read through the obsolete public overload, redirected to another host and refused, keeps the access guidance, since the refused-redirect wording names the agentic user.</summary>

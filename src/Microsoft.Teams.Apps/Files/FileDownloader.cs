@@ -652,15 +652,18 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             {
                 // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies.
                 // Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-                string? details = await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false);
+                string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                string? details = ExtractServiceError(body);
+                string? errorCode = ExtractServiceErrorCode(body);
 
                 // Graph redirected the read, and the host it redirected to refused it.
                 if (status == 401 && actor == FileActor.AgenticUser && AnsweredByAnotherHost(url, response.RequestMessage?.RequestUri))
                 {
-                    throw FileAccessException.RedirectRefused(details);
+                    throw FileAccessException.RedirectRefused(details, errorCode);
                 }
 
-                throw new FileAccessException(status, actor, details);
+                throw new FileAccessException(status, actor, details, errorCode);
             }
 
             if (!response.IsSuccessStatusCode)

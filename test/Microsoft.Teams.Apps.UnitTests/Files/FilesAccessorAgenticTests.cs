@@ -141,14 +141,16 @@ public class FilesAccessorAgenticTests
     /// </summary>
     [Theory]
     [InlineData("file-tenant", false)]
+    [InlineData("file-tenant", false, "personal")]
+    [InlineData("file-tenant", false, "channel")]
     [InlineData("\u00a0", false)]
     [InlineData(" \t", true)]
     [InlineData("", true)]
-    public async Task SkipsTheSharingLink_ForACardThatNamesATenant_OnAnAgenticUserTurn(string tenantId, bool readsTheLink)
+    public async Task SkipsTheSharingLink_ForACardThatNamesATenant_OnAnAgenticUserTurn(string tenantId, bool readsTheLink, string scope = "groupChat")
     {
         RecordingHandler handler = new();
         TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = DownloadUrl, tenantId, uniqueId = "odsp-unique-id", fileType = "pdf" });
-        FilesAccessor accessor = new(ActivityWith([attachment], "groupChat"), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+        FilesAccessor accessor = new(ActivityWith([attachment], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
 
         await Assert.Single(await accessor.ListAsync()).DownloadAsync();
 

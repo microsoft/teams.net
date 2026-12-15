@@ -459,7 +459,7 @@ public class FileAccessException : FileException
     /// </summary>
     public string? Details { get; }
 
-    /// <summary>SharePoint's error code, from a JSON error body's <c>error.code</c>, when a download URL was refused and the body gave one. <c>null</c> otherwise.</summary>
+    /// <summary>The service's error code, from a JSON error body's <c>error.code</c>, when it was captured.</summary>
     public string? ErrorCode { get; }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with the status Graph returned, the identity the fetch was attempted as, and whatever the service said.</summary>
@@ -511,15 +511,27 @@ public class FileAccessException : FileException
             errorCode);
     }
 
+    /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class for a Graph read's refusal, with the service's error code.</summary>
+    /// <param name="status">The HTTP status Graph returned.</param>
+    /// <param name="actor">The identity the fetch was attempted as.</param>
+    /// <param name="details">What the storage service said, already truncated.</param>
+    /// <param name="errorCode">The service's error code, from a JSON error body's <c>error.code</c>.</param>
+    internal FileAccessException(int status, FileActor? actor, string? details, string? errorCode)
+        : this(status, actor, details)
+    {
+        ErrorCode = errorCode;
+    }
+
     /// <summary>
     /// Graph redirected the read and the host it redirected to answered <c>401</c>.
     /// <para>The message never names the URL.</para>
     /// </summary>
     /// <param name="details">What the storage service said, already truncated.</param>
-    internal static FileAccessException RedirectRefused(string? details)
+    /// <param name="errorCode">The service's error code, from a JSON error body's <c>error.code</c>.</param>
+    internal static FileAccessException RedirectRefused(string? details, string? errorCode)
     {
         string message = "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs";
-        return new FileAccessException(string.IsNullOrEmpty(details) ? message : $"{message} (service said: {details})", 401, FileActor.AgenticUser, errorCode: null, details);
+        return new FileAccessException(string.IsNullOrEmpty(details) ? message : $"{message} (service said: {details})", 401, FileActor.AgenticUser, errorCode, details);
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with a specified error message. <see cref="Status"/> is left <c>0</c>.</summary>
