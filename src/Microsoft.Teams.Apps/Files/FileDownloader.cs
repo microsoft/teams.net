@@ -582,10 +582,21 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new FileCredentialException(actor, tokenFailure, $"cannot fetch file bytes through Graph: unexpected activity: {tokenFailure}");
         }
 
+        // The permissions guidance below is for a token without file permissions, not for a token that couldn't be acquired.
+        if (tokenFailure is not null && actor == FileActor.AgenticUser)
+        {
+            throw new FileCredentialException(
+                actor,
+                tokenFailure,
+                tokenFailure.Length == 0
+                    ? "cannot fetch file bytes through Graph: the agentic user's token could not be acquired"
+                    : $"cannot fetch file bytes through Graph: the agentic user's token could not be acquired ({tokenFailure})");
+        }
+
         // Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
         if (token is null || CarriesNoGraphPermissions(token))
         {
-            // An acquisition that threw is not the same as an identity with no permissions, and the guidance for one is wrong for the other, so the cause is carried rather than dropped.
+            // An app credential, reachable only through the obsolete public overloads, gets here when its acquisition threw too, so the cause is carried with the guidance.
             throw new FileCredentialException(actor, tokenFailure);
         }
 

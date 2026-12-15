@@ -589,6 +589,7 @@ public class ContextFilesCredentialTests
         {
             FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(() => file.DownloadAsync());
             Assert.Equal("tenantId is required to get an agentic user token", error.Cause);
+            Assert.Equal("cannot fetch file bytes through Graph: the agentic user's token could not be acquired (tenantId is required to get an agentic user token)", error.Message);
             Assert.Empty(provider.Scopes);
         }
     }

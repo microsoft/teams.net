@@ -169,21 +169,53 @@ public class FileDownloaderGraphTests
         Assert.Empty(handler.Calls);
     }
 
-    [Fact]
-    public async Task CarriesTheAcquisitionFailure_AsDetails_WhenTheCredentialThrows()
+    /// <summary>
+    /// When acquiring the agentic user's token throws, the error says the token could not be acquired and carries the cause, rather than the permissions guidance meant for a token without file permissions.
+    /// An empty cause leaves no empty parentheses.
+    /// </summary>
+    [Theory]
+    [InlineData("AADSTS82022: The service principal was not found in the tenant.", "cannot fetch file bytes through Graph: the agentic user's token could not be acquired (AADSTS82022: The service principal was not found in the tenant.)")]
+    [InlineData("", "cannot fetch file bytes through Graph: the agentic user's token could not be acquired")]
+    public async Task SaysTheTokenCouldNotBeAcquired_WhenTheAgenticUsersCredentialThrows(string cause, string expected)
     {
-        // An acquisition that threw and an identity with no permissions both arrive here as "no token", but the fixes differ: one is a transient or configuration fault, the other is a consent problem. The canned guidance names consent, so without the cause a transient Entra failure reads as a permissions problem that is not there.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
-        GraphCredential throwing = new(
-            FileActor.AgenticUser,
-            _ => throw new InvalidOperationException("AADSTS7000215: Invalid client secret provided."),
-            null);
+        GraphCredential throwing = new(FileActor.AgenticUser, _ => throw new InvalidOperationException(cause), null);
 
         FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
             () => OpenAsync(DownloaderFor(handler), null, ContentUrl, throwing));
+
+        Assert.Equal(expected, error.Message);
         Assert.Equal(FileActor.AgenticUser, error.Actor);
-        Assert.Equal("AADSTS7000215: Invalid client secret provided.", error.Cause);
+        Assert.Equal(cause, error.Cause);
         Assert.Empty(handler.Calls);
+    }
+
+    /// <summary>An app credential's acquisition failure, reachable only through the obsolete public overloads, keeps its existing message.</summary>
+    [Fact]
+    public async Task KeepsTheExistingMessage_WhenAnAppCredentialThrows()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        GraphCredential throwing = new(FileActor.App, _ => throw new InvalidOperationException("AADSTS7000215: Invalid client secret provided."), null);
+
+        FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
+            () => OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, throwing));
+
+        Assert.Equal($"cannot fetch file bytes through Graph: {FileCredentialException.NoCredentialGuidance(FileActor.App)} (AADSTS7000215: Invalid client secret provided.)", error.Message);
+        Assert.Equal("AADSTS7000215: Invalid client secret provided.", error.Cause);
+    }
+
+    /// <summary>An unexpected activity is still reported as one, ahead of the token-acquisition message.</summary>
+    [Fact]
+    public async Task ReportsAnUnexpectedActivity_AheadOfTheTokenAcquisitionMessage()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        GraphCredential unexpected = new(FileActor.AgenticUser, _ => throw new UnexpectedActivityException("agentic user recipient has no agentic app ID"), null);
+
+        FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
+            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, unexpected));
+
+        Assert.StartsWith("cannot fetch file bytes through Graph: unexpected activity:", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not be acquired", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -211,6 +243,8 @@ public class FileDownloaderGraphTests
         FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
             () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, unrelated)));
         Assert.Equal(FileActor.AgenticUser, error.Actor);
+        Assert.Contains("no usable Graph permissions", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not be acquired", error.Message, StringComparison.Ordinal);
         Assert.Empty(handler.Calls);
     }
 
