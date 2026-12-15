@@ -164,16 +164,21 @@ public sealed class TeamsStreamingWriter
     }
 
     /// <summary>
-    /// Sends an informative placeholder (streamType = "informative").
+    /// Send informative updates before appending the response (ex. "Thinking...").
     /// Optional — if omitted the first <see cref="AppendResponseAsync(string, CancellationToken)"/> call begins the stream.
     /// </summary>
+    /// <param name="text">The status text to send.</param>
+    /// <param name="cancellationToken">A cancellation token that can be used to cancel the operation.</param>
     public Task SendInformativeUpdateAsync(string text, CancellationToken cancellationToken = default)
         => SendInformativeUpdateCoreAsync(text, null, cancellationToken);
 
     /// <summary>
-    /// Sends an informative placeholder (streamType = "informative") rendered with the given
+    /// Send informative updates before appending the response (ex. "Thinking..."), rendered with the given
     /// <paramref name="textFormat"/> (ex. extended markdown).
     /// </summary>
+    /// <param name="text">The status text to send.</param>
+    /// <param name="textFormat">Format of <paramref name="text"/> (ex. extended markdown).</param>
+    /// <param name="cancellationToken">A cancellation token that can be used to cancel the operation.</param>
     /// <remarks>
     /// The format applies to this informative chunk only; it does not change the format of
     /// subsequent streamed chunks or the final message.
