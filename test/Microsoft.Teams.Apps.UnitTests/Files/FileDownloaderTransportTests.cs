@@ -214,6 +214,41 @@ public class FileDownloaderTransportTests
     }
 
     /// <summary>
+    /// Graph answers an agentic user's read with a 302 to the drive item on the same host. The registered client follows it, and both requests carry the agentic user's token, the <c>Prefer</c> header and the SDK's <c>User-Agent</c>.
+    /// </summary>
+    [Fact]
+    public async Task DiRegisteredDownloader_KeepsTheAgenticUsersHeaders_OnGraphsSameHostRedirect()
+    {
+        GraphRedirectHandler handler = new();
+        using ServiceProvider provider = BuildAppContainer(handler);
+
+        DownloadedFile downloaded = await AgenticFile(provider.GetRequiredService<FileDownloader>()).DownloadAsync();
+
+        Assert.Equal("bytes", Encoding.UTF8.GetString(downloaded.Bytes.ToArray()));
+        Assert.Equal(["/shares/", "/v1.0/drives/b!1/items/01/content"], handler.Requests.Select(r => r.RequestUri!.AbsolutePath.Contains("/shares/", StringComparison.Ordinal) ? "/shares/" : r.RequestUri.AbsolutePath));
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal("Bearer agent-token", request.Headers.Authorization?.ToString());
+            Assert.Equal("redeemSharingLink, useGraphUrl", string.Join(", ", request.Headers.GetValues("Prefer")));
+            Assert.Equal($"teams.net/{TeamsBotApplication.Version}", request.Headers.UserAgent.ToString());
+        });
+    }
+
+    /// <summary>Answers the <c>/shares</c> read with a 302 to the drive item on the same host, and the drive item with bytes.</summary>
+    private sealed class GraphRedirectHandler : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return Task.FromResult(request.RequestUri!.AbsolutePath.Contains("/shares/", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri($"https://{request.RequestUri.Host}/v1.0/drives/b!1/items/01/content") }, RequestMessage = request }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes"), RequestMessage = request });
+        }
+    }
+
+    /// <summary>
     /// The Graph branch must set the header per request rather than on the client, or the credential would ride along on the very next pre-authorized download through the same shared client.
     /// </summary>
     [Fact]

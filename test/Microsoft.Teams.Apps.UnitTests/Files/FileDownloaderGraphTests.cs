@@ -29,9 +29,13 @@ public class FileDownloaderGraphTests
 
         public List<(Uri? Url, string? Authorization)> Calls { get; } = [];
 
+        /// <summary>The <c>Prefer</c> values each request carried, as sent.</summary>
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls.Add((request.RequestUri, request.Headers.Authorization?.ToString()));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
 
             (HttpStatusCode status, string? body) = _responses[Math.Min(_index++, _responses.Count - 1)];
             HttpResponseMessage response = new(status);
@@ -364,6 +368,42 @@ public class FileDownloaderGraphTests
         Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
         Assert.Contains("agent-token", authorization, StringComparison.Ordinal);
         Assert.Empty(sharePointScopes);
+    }
+
+    /// <summary>An agentic user's Graph read sends one <c>Prefer</c> value asking Graph to redeem a sharing link and return the bytes itself.</summary>
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task SendsOnePreferHeader_OnAnAgenticUsersGraphRead(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
+
+        Assert.Equal(["redeemSharingLink, useGraphUrl"], Assert.Single(handler.Prefers));
+    }
+
+    /// <summary>A bot's download URL read and the obsolete public overload's Graph reads send no <c>Prefer</c>.</summary>
+    [Fact]
+    public async Task SendsNoPrefer_OnABotsDownloadUrlRead_OrAPublicOverloadGraphRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using (await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, null))
+        {
+        }
+
+        await using (await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, App(handler)))
+        {
+        }
+
+        await using (await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), ConversationType.GroupChat))
+        {
+        }
+
+        Assert.Equal(3, handler.Prefers.Count);
+        Assert.All(handler.Prefers, Assert.Empty);
     }
 
     /// <summary>

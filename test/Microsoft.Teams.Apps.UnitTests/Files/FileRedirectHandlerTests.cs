@@ -14,9 +14,12 @@ public class FileRedirectHandlerTests
     {
         public List<(Uri Url, AuthenticationHeaderValue? Authorization)> Sent { get; } = [];
 
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Sent.Add((request.RequestUri!, request.Headers.Authorization));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
             HttpResponseMessage response = respond(request);
             response.RequestMessage = request;
             return Task.FromResult(response);
@@ -54,6 +57,26 @@ public class FileRedirectHandlerTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(new Uri("https://smba.trafficmanager.net/next"), inner.Sent[1].Url);
         Assert.Equal("test-credential", inner.Sent[1].Authorization?.Parameter);
+    }
+
+    /// <summary>A hop to another host keeps the request's <c>Prefer</c> header and drops <c>Authorization</c>.</summary>
+    [Fact]
+    public async Task KeepsPrefer_AndDropsAuthorization_OnAHopToAnotherHost()
+    {
+        ScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com"
+            ? Redirect("https://contoso.sharepoint.com/download")
+            : new HttpResponseMessage(HttpStatusCode.OK));
+        using HttpMessageInvoker invoker = new(new FileRedirectHandler { InnerHandler = inner });
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://graph.microsoft.com/v1.0/shares/u!x/driveItem/content");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
+        request.Headers.TryAddWithoutValidation("Prefer", "redeemSharingLink, useGraphUrl");
+
+        using HttpResponseMessage response = await invoker.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(2, inner.Sent.Count);
+        Assert.Null(inner.Sent[1].Authorization);
+        Assert.Equal(["redeemSharingLink, useGraphUrl"], inner.Prefers[1]);
     }
 
     [Fact]
