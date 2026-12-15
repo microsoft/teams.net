@@ -42,6 +42,9 @@ public sealed class BotTokenProvider(
     /// </summary>
     internal IOptionsMonitor<MicrosoftIdentityApplicationOptions>? ApplicationOptions { get; init; }
 
+    /// <summary>Whether the named MSAL options configure a tenant. <c>null</c> when built outside the SDK's registration, where the options can't be read.</summary>
+    internal bool? HasConfiguredTenant => ApplicationOptions is null ? null : !string.IsNullOrEmpty(ApplicationOptions.Get(OptionsName).TenantId);
+
     internal ILogger Logger { get; init; } = NullLogger.Instance;
 
     /// <summary>
@@ -83,7 +86,20 @@ public sealed class BotTokenProvider(
     /// <param name="scope">The resource scope to request, e.g. <c>https://graph.microsoft.com/.default</c>.</param>
     /// <param name="cancellationToken">A token to cancel the acquisition.</param>
     /// <returns>The bearer token without its scheme prefix, or <c>null</c> when the identity cannot back one.</returns>
-    public async Task<string?> GetAgenticUserTokenAsync(AgenticIdentity identity, string scope, CancellationToken cancellationToken = default)
+    // No tenant override, matching the outbound pipeline's agentic acquisition.
+    public Task<string?> GetAgenticUserTokenAsync(AgenticIdentity identity, string scope, CancellationToken cancellationToken = default)
+        => GetAgenticUserTokenAsync(identity, scope, tenantId: null, cancellationToken);
+
+    /// <summary>
+    /// Acquire a user-delegated token for an Agentic User in <paramref name="tenantId"/>, through the federated identity exchange.
+    /// <para>Internal: the file helpers use it to read files in the tenant the agentic user's turn belongs to.</para>
+    /// </summary>
+    /// <param name="identity">The agentic identity to act as. Returns <c>null</c> when it does not name both an agentic app and an agentic user, which is the shape a blueprint-level identity has.</param>
+    /// <param name="scope">The resource scope to request, e.g. <c>https://graph.microsoft.com/.default</c>.</param>
+    /// <param name="tenantId">Tenant to acquire against. <c>null</c> or empty leaves the configured authority alone.</param>
+    /// <param name="cancellationToken">A token to cancel the acquisition.</param>
+    /// <returns>The bearer token without its scheme prefix, or <c>null</c> when the identity cannot back one.</returns>
+    internal async Task<string?> GetAgenticUserTokenAsync(AgenticIdentity identity, string scope, string? tenantId, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(identity);
 
@@ -94,10 +110,13 @@ public sealed class BotTokenProvider(
             return null;
         }
 
-        // No tenant override, matching the outbound pipeline's agentic acquisition: the agent user identity already
-        // names the directory the token is minted in.
         AuthorizationHeaderProviderOptions options = CreateOptions(OptionsName, managedIdentityOptions, out _);
         options.WithAgentUserIdentity(identity.AgenticAppId, agenticUserGuid);
+
+        if (!string.IsNullOrEmpty(tenantId))
+        {
+            options.AcquireTokenOptions.Tenant = tenantId;
+        }
 
         return StripScheme(await _authorizationHeaderProvider
             .CreateAuthorizationHeaderAsync([scope], options, null, cancellationToken)

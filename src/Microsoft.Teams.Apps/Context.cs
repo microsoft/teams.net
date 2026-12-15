@@ -70,7 +70,7 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
             Activity.Recipient?.GetAgenticIdentity(),
             agenticUserTurn,
             TeamsBotApplication.GraphBaseUrl,
-            TeamsBotApplication.GetAgenticGraphTokenAsync),
+            (identity, ct) => TeamsBotApplication.GetAgenticGraphTokenAsync(identity, Activity.TenantId, ct)),
         // Inline images are read with the turn's Bot API token, not Graph.
         FilesCredential.SelectInlineImage(
             Activity.Recipient?.GetAgenticIdentity(),

@@ -373,8 +373,9 @@ public class TeamsBotApplication : BotApplication
     /// <para>Separate from <see cref="GetAppGraphTokenAsync"/> because the identity differs, not merely the scope: this reads as the agent, so it sees what was shared with the agent rather than everything the app may read.</para>
     /// </summary>
     /// <param name="identity">The agentic identity to act as.</param>
+    /// <param name="tenantId">The activity's tenant, used when <paramref name="identity"/> carries none. When both are absent, the configured tenant is used, and the acquisition fails when none is configured.</param>
     /// <param name="cancellationToken">A token to cancel the acquisition.</param>
-    internal Task<string?> GetAgenticGraphTokenAsync(AgenticIdentity identity, CancellationToken cancellationToken = default)
+    internal Task<string?> GetAgenticGraphTokenAsync(AgenticIdentity identity, string? tenantId, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(identity);
 
@@ -384,7 +385,14 @@ public class TeamsBotApplication : BotApplication
             return Task.FromResult<string?>(null);
         }
 
-        return TokenProvider?.GetAgenticUserTokenAsync(identity, GraphScope, cancellationToken) ?? Task.FromResult<string?>(null);
+        string? tenant = string.IsNullOrEmpty(identity.TenantId) ? tenantId : identity.TenantId;
+
+        if (string.IsNullOrEmpty(tenant) && TokenProvider?.HasConfiguredTenant == false)
+        {
+            return Task.FromException<string?>(new InvalidOperationException("tenantId is required to get an agentic user token"));
+        }
+
+        return TokenProvider?.GetAgenticUserTokenAsync(identity, GraphScope, tenant, cancellationToken) ?? Task.FromResult<string?>(null);
     }
 
     private const string BotApiAgenticScope = "https://botapi.skype.com/.default";

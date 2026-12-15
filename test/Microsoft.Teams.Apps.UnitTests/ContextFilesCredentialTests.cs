@@ -6,7 +6,9 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Identity.Abstractions;
+using Microsoft.Identity.Web;
 using Microsoft.Teams.Apps.Clients;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
@@ -38,9 +40,12 @@ public class ContextFilesCredentialTests
 
         public List<string?> OptionsNames { get; } = [];
 
+        /// <summary>The tenant each agentic user acquisition is asked for, by scope.</summary>
+        public List<(string Scope, string? Tenant)> AgenticUserTenants { get; } = [];
+
         public BotTokenProvider Provider { get; }
 
-        public RecordingTokenProvider()
+        public RecordingTokenProvider(string? configuredTenant = null)
         {
             Mock<IAuthorizationHeaderProvider> header = new();
 
@@ -56,14 +61,27 @@ public class ContextFilesCredentialTests
 
             header
                 .Setup(h => h.CreateAuthorizationHeaderAsync(It.IsAny<IEnumerable<string>>(), It.IsAny<AuthorizationHeaderProviderOptions>(), It.IsAny<System.Security.Claims.ClaimsPrincipal>(), It.IsAny<CancellationToken>()))
-                .Returns((IEnumerable<string> scopes, AuthorizationHeaderProviderOptions _, System.Security.Claims.ClaimsPrincipal? __, CancellationToken ___) =>
+                .Returns((IEnumerable<string> scopes, AuthorizationHeaderProviderOptions options, System.Security.Claims.ClaimsPrincipal? __, CancellationToken ___) =>
                 {
                     Scopes.Add(scopes.Single());
+                    AgenticUserTenants.Add((scopes.Single(), options.AcquireTokenOptions.Tenant));
                     return Task.FromResult("Bearer agent-token");
                 });
 
-            Provider = new BotTokenProvider(header.Object);
+            Provider = configuredTenant is null
+                ? new BotTokenProvider(header.Object)
+                : new BotTokenProvider(header.Object) { ApplicationOptions = new TenantOptions(configuredTenant) };
         }
+    }
+
+    /// <summary>Named MSAL options that configure only a tenant, under the token provider's default options name, and nothing under any other name.</summary>
+    private sealed class TenantOptions(string tenantId) : IOptionsMonitor<MicrosoftIdentityApplicationOptions>
+    {
+        public MicrosoftIdentityApplicationOptions CurrentValue => Get(null);
+
+        public MicrosoftIdentityApplicationOptions Get(string? name) => name == "AzureAd" ? new() { TenantId = tenantId } : new();
+
+        public IDisposable? OnChange(Action<MicrosoftIdentityApplicationOptions, string?> listener) => null;
     }
 
     private static TeamsBotApplication BuildApp(Uri? graphBaseUrl = null, RecordingTokenProvider? tokenProvider = null, FileDownloader? fileDownloader = null)
@@ -90,7 +108,7 @@ public class ContextFilesCredentialTests
     }
 
     /// <summary>An inbound message carrying one uploaded file, and optionally an agentic recipient. <paramref name="recipient"/> replaces the recipient when given.</summary>
-    private static MessageActivity ActivityWith(bool agenticRecipient, ChannelAccount? recipient = null, bool withDownloadUrl = true)
+    private static MessageActivity ActivityWith(bool agenticRecipient, ChannelAccount? recipient = null, bool withDownloadUrl = true, string? activityTenant = "activity-tenant")
     {
         CoreActivity core = new() { Type = TeamsActivityTypes.Message, ChannelId = "msteams" };
 
@@ -109,7 +127,10 @@ public class ContextFilesCredentialTests
 
         Conversation conversation = new("conv-1");
         conversation.Properties["conversationType"] = JsonSerializer.SerializeToElement("personal");
-        conversation.Properties["tenantId"] = JsonSerializer.SerializeToElement("activity-tenant");
+        if (activityTenant is not null)
+        {
+            conversation.Properties["tenantId"] = JsonSerializer.SerializeToElement(activityTenant);
+        }
         core.Conversation = conversation;
 
         core.Recipient = recipient ?? (agenticRecipient
@@ -512,6 +533,64 @@ public class ContextFilesCredentialTests
 
         Assert.Equal(new[] { "https://graph.microsoft.com/.default", "https://botapi.skype.com/.default" }, provider.Scopes);
         Assert.Empty(provider.OptionsNames);
+    }
+
+    /// <summary>
+    /// The agentic user's file token is acquired in the recipient's own tenant, or the activity's when the recipient carries none, as in the TypeScript and Python SDKs.
+    /// The inline image token keeps no tenant, matching the turn's API client.
+    /// </summary>
+    [Theory]
+    [InlineData("recipient-tenant", "recipient-tenant")]
+    [InlineData(null, "activity-tenant")]
+    [InlineData("", "activity-tenant")]
+    public async Task AcquiresTheAgenticUsersFileToken_InTheRecipientsTenant_ElseTheActivitys(string? recipientTenant, string expectedTenant)
+    {
+        RecordingTokenProvider provider = new();
+        TeamsBotApplication app = BuildApp(tokenProvider: provider);
+        ChannelAccount recipient = new()
+        {
+            Id = "bot-1",
+            AgenticAppId = "agent-app",
+            AgenticUserId = "31e29ddb-e4ce-427e-8bda-1a37eb12d43f",
+            TenantId = recipientTenant,
+        };
+        IncomingFile file = Assert.Single(await new Context<MessageActivity>(app, ActivityWith(agenticRecipient: true, recipient)).Files.ListAsync());
+        IncomingFile image = Assert.Single(await new Context<MessageActivity>(app, InlineImageActivityWith(agenticRecipient: true)).Files.ListAsync());
+
+        await file.Credential!.GetTokenAsync();
+        await image.BotApiCredential!.GetTokenAsync();
+
+        Assert.Equal(
+            new (string, string?)[] { ("https://graph.microsoft.com/.default", expectedTenant), ("https://botapi.skype.com/.default", null) },
+            provider.AgenticUserTenants);
+    }
+
+    /// <summary>
+    /// With no recipient or activity tenant, the file token is acquired in the configured tenant, as in the TypeScript and Python SDKs, and the read fails before any token request when none is configured.
+    /// A token provider built outside the SDK's registration has no options to read, so the acquisition goes ahead without a tenant.
+    /// </summary>
+    [Theory]
+    [InlineData("configured-tenant", true)]
+    [InlineData("", false)]
+    [InlineData(null, true)]
+    public async Task AcquiresTheAgenticUsersFileToken_InTheConfiguredTenant_AndFailsWhenThereIsNone(string? configuredTenant, bool acquires)
+    {
+        RecordingTokenProvider provider = new(configuredTenant);
+        ChannelAccount recipient = new() { Id = "bot-1", AgenticAppId = "agent-app", AgenticUserId = "31e29ddb-e4ce-427e-8bda-1a37eb12d43f" };
+        IncomingFile file = Assert.Single(await new Context<MessageActivity>(BuildApp(tokenProvider: provider), ActivityWith(agenticRecipient: true, recipient, activityTenant: null)).Files.ListAsync());
+
+        if (acquires)
+        {
+            Assert.NotNull(await file.Credential!.GetTokenAsync());
+            // No override, so Microsoft.Identity.Web acquires in the configured tenant.
+            Assert.Equal(new (string, string?)[] { ("https://graph.microsoft.com/.default", null) }, provider.AgenticUserTenants);
+        }
+        else
+        {
+            FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(() => file.DownloadAsync());
+            Assert.Equal("tenantId is required to get an agentic user token", error.Cause);
+            Assert.Empty(provider.Scopes);
+        }
     }
 
     // ==================== Inline images ====================
