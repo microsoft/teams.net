@@ -74,39 +74,431 @@ public partial class FileDownloaderSharePointTests
         Assert.Equal(expected, requests.SingleRequest());
     }
 
+    private static readonly Uri AgenticContentUrl = new("https://contoso.sharepoint.com/personal/a/Documents/report.pdf");
+
+    private static readonly GraphCredential AgenticUserGraph = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-real-graph-token"));
+
+    /// <summary>Open a file on an agentic user's turn in <c>personal</c>, with a sharing link when <paramref name="link"/> is given.</summary>
+    private static Task<OpenedFileStream> OpenAgenticAsync(HttpMessageHandler handler, Uri? link = null, SharePointCredential? sharePoint = null, CancellationToken cancellationToken = default)
+        => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            link,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            AgenticUserGraph,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePoint,
+            tenantId: null,
+            teamsTurn: true,
+            cancellationToken);
+
     /// <summary>
-    /// An agentic user's turn reads the file through Graph. The bot's SharePoint token is never requested, the Graph read is the only request, and nothing is recorded as a download URL request.
+    /// An agentic user's turn reads the file through Graph, and records that read with its route: <c>link</c> through the card's sharing link, <c>content_url</c> otherwise.
+    /// The bot's SharePoint token is never requested.
     /// </summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task RecordsAnAgenticUsersTurn_WhichReadsThroughGraph(bool hasDownloadUrl)
+    [InlineData(false, AppsTelemetry.FilesDownloadRoutes.ContentUrl)]
+    [InlineData(true, AppsTelemetry.FilesDownloadRoutes.Link)]
+    public async Task RecordsAnAgenticUsersGraphRead_WithItsRoute(bool hasLink, string route)
     {
         using SpanCapture capture = new();
         using DownloadRequests requests = new();
-        RecordingHandler handler = new();
         List<(string Scope, string TenantId)> calls = [];
-        GraphCredential agenticUser = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-real-graph-token"));
 
-        await using OpenedFileStream opened = await new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
-            ConversationType.Personal,
-            hasDownloadUrl ? DownloadUrl : null,
-            new Uri("https://contoso.sharepoint.com/personal/a/Documents/report.pdf"),
-            contentType: null,
-            priorFetchSucceeded: false,
-            agenticUser,
-            AttachmentStyle.File,
-            botApiCredential: null,
-            CredentialOfKind(Certificate, calls: calls),
-            FileTenant,
-            teamsTurn: true,
-            CancellationToken.None);
+        await using OpenedFileStream opened = await OpenAgenticAsync(new RecordingHandler(), hasLink ? DownloadUrl : null, CredentialOfKind(Certificate, calls: calls));
 
         Assert.Empty(calls);
         Assert.Empty(capture.AuthOutbound());
-        Assert.Contains("/shares/", Assert.Single(handler.Calls).Url!.OriginalString, StringComparison.Ordinal);
+        Dictionary<string, object?> expected = new()
+        {
+            [AppsTelemetry.Tags.FilesDownloadRoute] = route,
+            [AppsTelemetry.Tags.HttpResponseStatusCode] = 200,
+        };
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(ActivityKind.Internal, download.Kind);
+        Assert.Equal(expected, TagsOf(download));
+        Assert.Equal(expected, requests.SingleRequest());
+    }
+
+    /// <summary>
+    /// A refused agentic user read puts the service's error code on the span only, and records neither a message, an exception nor the service's text.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, AppsTelemetry.FilesDownloadErrorReasons.Refused)]
+    [InlineData(HttpStatusCode.Unauthorized, AppsTelemetry.FilesDownloadErrorReasons.Refused)]
+    [InlineData(HttpStatusCode.NotFound, AppsTelemetry.FilesDownloadErrorReasons.NotFound)]
+    [InlineData(HttpStatusCode.TooManyRequests, AppsTelemetry.FilesDownloadErrorReasons.Throttled)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, AppsTelemetry.FilesDownloadErrorReasons.Throttled, "30")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, AppsTelemetry.FilesDownloadErrorReasons.Failed)]
+    [InlineData(HttpStatusCode.InternalServerError, AppsTelemetry.FilesDownloadErrorReasons.Failed)]
+    [InlineData(HttpStatusCode.Conflict, AppsTelemetry.FilesDownloadErrorReasons.Failed)]
+    public async Task RecordsAFailedAgenticUsersGraphRead_WithTheCodeOnTheSpanOnly_AndNoMessage(HttpStatusCode status, string errorReason, string? retryAfter = null)
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        JsonErrorHandler handler = new(status, """{"error":{"code":"itemNotFound","message":"The resource could not be found."}}""", retryAfter);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => OpenAgenticAsync(handler));
+
+        Dictionary<string, object?> counted = new()
+        {
+            [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.ContentUrl,
+            [AppsTelemetry.Tags.HttpResponseStatusCode] = (int)status,
+            [AppsTelemetry.Tags.FilesDownloadErrorReason] = errorReason,
+        };
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(new Dictionary<string, object?>(counted) { [AppsTelemetry.Tags.FilesDownloadErrorCode] = "itemNotFound" }, TagsOf(download));
+        Assert.Equal(counted, requests.SingleRequest());
+        Assert.Equal(ActivityStatusCode.Error, download.Status);
+        Assert.Null(download.StatusDescription);
+        Assert.Empty(download.Events);
+        Assert.DoesNotContain(RecordedValues(capture, requests), value => value.Contains("could not be found", StringComparison.Ordinal));
+    }
+
+    /// <summary>A failed sharing link read records the link route and the service's code, and never the link, its encoded form, the token or the service's text.</summary>
+    [Fact]
+    public async Task RecordsAFailedSharingLinkRead_WithoutTheLinkOrTheToken()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        JsonErrorHandler handler = new(HttpStatusCode.NotFound, """{"error":{"code":"itemNotFound","message":"The resource could not be found."}}""");
+
+        await Assert.ThrowsAnyAsync<Exception>(() => OpenAgenticAsync(handler, DownloadUrl));
+
+        Dictionary<string, object?> counted = new()
+        {
+            [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Link,
+            [AppsTelemetry.Tags.HttpResponseStatusCode] = 404,
+            [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.NotFound,
+        };
+        Assert.Equal(new Dictionary<string, object?>(counted) { [AppsTelemetry.Tags.FilesDownloadErrorCode] = "itemNotFound" }, TagsOf(Assert.Single(capture.FilesDownload())));
+        Assert.Equal(counted, requests.SingleRequest());
+        Assert.All(RecordedValues(capture, requests), value =>
+        {
+            Assert.DoesNotContain(DownloadUrl.Host, value, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("u!", value, StringComparison.Ordinal);
+            Assert.DoesNotContain("not-a-real-graph-token", value, StringComparison.Ordinal);
+            Assert.DoesNotContain("could not be found", value, StringComparison.Ordinal);
+        });
+    }
+
+    /// <summary>An agentic user read that gets no response records why: the caller gave up, or the request failed on the way.</summary>
+    [Theory]
+    [InlineData(true, AppsTelemetry.FilesDownloadErrorReasons.Cancelled)]
+    [InlineData(false, AppsTelemetry.FilesDownloadErrorReasons.Network)]
+    public async Task RecordsAnAgenticUsersGraphRead_ThatGotNoResponse(bool callerCancels, string errorReason)
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        using CancellationTokenSource cancel = new();
+        HttpMessageHandler handler = callerCancels ? new CancellingHandler(cancel) : new UnansweredHandler();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => OpenAgenticAsync(handler, cancellationToken: callerCancels ? cancel.Token : default));
+
+        Dictionary<string, object?> expected = new()
+        {
+            [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.ContentUrl,
+            [AppsTelemetry.Tags.FilesDownloadErrorReason] = errorReason,
+        };
+        Assert.Equal(expected, requests.SingleRequest());
+        Assert.Equal(expected, TagsOf(Assert.Single(capture.FilesDownload())));
+    }
+
+    /// <summary>When the agentic user's token can't be acquired, no request is counted, and the failed span still says which read it was.</summary>
+    [Fact]
+    public async Task RecordsTheRoute_OnASpanThatFailedBeforeAnyRequest()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        GraphCredential throwing = new(FileActor.AgenticUser, _ => throw new InvalidOperationException("AADSTS82022"));
+
+        await Assert.ThrowsAsync<FileCredentialException>(() => new FileDownloader(new HttpClient(new RecordingHandler())).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            throwing,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None));
+
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(new Dictionary<string, object?> { [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.ContentUrl }, TagsOf(download));
+        Assert.Equal(ActivityStatusCode.Error, download.Status);
+        Assert.Empty(download.Events);
+        Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>A caller who already gave up gets no token acquired and no request sent, and nothing is counted.</summary>
+    [Fact]
+    public async Task SendsAndCountsNothing_WhenTheCallerHasAlreadyCancelled()
+    {
+        using DownloadRequests requests = new();
+        using CancellationTokenSource cancel = new();
+        await cancel.CancelAsync();
+        RecordingHandler handler = new();
+        int acquisitions = 0;
+        GraphCredential counting = new(FileActor.AgenticUser, _ =>
+        {
+            acquisitions++;
+            return Task.FromResult<string?>("not-a-real-graph-token");
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            counting,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+
+        Assert.Equal(0, acquisitions);
+        Assert.Empty(handler.Calls);
+        Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>A caller who gives up while the token is acquired is sent no request, and nothing is counted.</summary>
+    [Fact]
+    public async Task SendsAndCountsNothing_WhenTheCallerCancelsWhileTheTokenIsAcquired()
+    {
+        using DownloadRequests requests = new();
+        using CancellationTokenSource cancel = new();
+        RecordingHandler handler = new();
+        GraphCredential cancelling = new(FileActor.AgenticUser, async _ =>
+        {
+            await cancel.CancelAsync();
+            return "not-a-real-graph-token";
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            cancelling,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+
+        Assert.Empty(handler.Calls);
+        Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>A Graph read through the obsolete public overload records nothing, as before.</summary>
+    [Fact]
+    public async Task RecordsNothing_ForAPublicOverloadGraphRead()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+
+        await using OpenedFileStream opened = await new FileDownloader(new HttpClient(new RecordingHandler())).OpenFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            AgenticUserGraph,
+            CancellationToken.None);
+
         Assert.Empty(capture.FilesDownload());
         Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>Answers every request with one status, a JSON error body and an optional <c>Retry-After</c>, or a body stream when one is given.</summary>
+    private sealed class JsonErrorHandler(HttpStatusCode status, string body, string? retryAfter = null, Func<Stream>? bodyStream = null) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = new(status)
+            {
+                Content = bodyStream is null ? new StringContent(body, Encoding.UTF8, "application/json") : new StreamContent(bodyStream()),
+                RequestMessage = request,
+            };
+
+            if (retryAfter is not null)
+            {
+                response.Headers.TryAddWithoutValidation("Retry-After", retryAfter);
+            }
+
+            return Task.FromResult(response);
+        }
+    }
+
+    /// <summary>A body stream that returns <c>text</c>, then cancels the caller's token as it reports the end of the body.</summary>
+    private sealed class CancelAtEndStream(CancellationTokenSource cancel, string text) : MemoryStream(Encoding.UTF8.GetBytes(text))
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await base.ReadAsync(buffer, CancellationToken.None);
+            if (read == 0)
+            {
+                await cancel.CancelAsync();
+            }
+
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <summary>A caller who cancels just as a refused read's error body finishes reading gets the read counted with its status, and no reason.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task CountsTheRead_WithNoReason_WhenTheCallerCancelsAsTheErrorBodyFinishes(HttpStatusCode status)
+    {
+        using DownloadRequests requests = new();
+        using CancellationTokenSource cancel = new();
+        JsonErrorHandler handler = new(status, string.Empty, bodyStream: () => new CancelAtEndStream(cancel, """{"error":{"code":"itemNotFound","message":"no"}}"""));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => OpenAgenticAsync(handler, cancellationToken: cancel.Token));
+
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.ContentUrl,
+                [AppsTelemetry.Tags.HttpResponseStatusCode] = (int)status,
+            },
+            requests.SingleRequest());
+    }
+
+    /// <summary>A read answered through a final hop that left https was still sent, so it's counted with its status, and the error is unchanged.</summary>
+    [Fact]
+    public async Task CountsARead_AnsweredThroughAnHttpHop()
+    {
+        using DownloadRequests requests = new();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => OpenAgenticAsync(new HttpHopHandler()));
+
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.ContentUrl,
+                [AppsTelemetry.Tags.HttpResponseStatusCode] = 200,
+            },
+            requests.SingleRequest());
+    }
+
+    /// <summary>Answers with bytes from an <c>http</c> address, as a client without the redirect handler can.</summary>
+    private sealed class HttpHopHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("bytes"),
+                RequestMessage = new HttpRequestMessage(HttpMethod.Get, "http://contoso.sharepoint.com/download"),
+            });
+    }
+
+    /// <summary>A caller who gives up while a credential that ignores the token is still acquiring one stops waiting, and nothing is sent or counted.</summary>
+    [Fact]
+    public async Task StopsWaitingForTheToken_WhenTheCallerCancels()
+    {
+        using DownloadRequests requests = new();
+        using CancellationTokenSource cancel = new();
+        TaskCompletionSource<string?> never = new();
+        RecordingHandler handler = new();
+        GraphCredential ignoresCancel = new(FileActor.AgenticUser, _ =>
+        {
+            cancel.Cancel();
+            return never.Task;
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            ignoresCancel,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Empty(handler.Calls);
+        Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>The obsolete public overload keeps waiting for a credential that ignores the caller's cancel, as before.</summary>
+    [Fact]
+    public async Task KeepsWaitingForTheToken_ForAPublicOverloadRead_WhenTheCallerCancels()
+    {
+        using CancellationTokenSource cancel = new();
+        TaskCompletionSource<string?> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        RecordingHandler handler = new();
+        GraphCredential ignoresCancel = new(FileActor.AgenticUser, _ =>
+        {
+            cancel.Cancel();
+            return pending.Task;
+        });
+
+        Task<OpenedFileStream> read = new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            ignoresCancel,
+            cancel.Token);
+        await Task.Delay(100);
+        Assert.False(read.IsCompleted);
+
+        pending.SetResult("not-a-real-graph-token");
+        Exception? error = await Record.ExceptionAsync(async () => await (await read.WaitAsync(TimeSpan.FromSeconds(10))).DisposeAsync());
+
+        Assert.Null(error);
+        Assert.Single(handler.Calls);
+    }
+
+    /// <summary>The obsolete public overload keeps its behavior with a cancelled token: its credential is still asked for a token, and the request is still sent.</summary>
+    [Fact]
+    public async Task StillAcquiresTheToken_ForAPublicOverloadRead_WithACancelledToken()
+    {
+        using CancellationTokenSource cancel = new();
+        await cancel.CancelAsync();
+        int acquisitions = 0;
+        GraphCredential counting = new(FileActor.AgenticUser, _ =>
+        {
+            acquisitions++;
+            return Task.FromResult<string?>("not-a-real-graph-token");
+        });
+        RecordingHandler handler = new();
+
+        Exception? error = await Record.ExceptionAsync(async () =>
+        {
+            await using OpenedFileStream opened = await new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
+                ConversationType.Personal,
+                null,
+                AgenticContentUrl,
+                contentType: null,
+                priorFetchSucceeded: false,
+                counting,
+                cancel.Token);
+        });
+
+        Assert.Null(error);
+        Assert.Equal(1, acquisitions);
+        Assert.Single(handler.Calls);
     }
 
     /// <summary>

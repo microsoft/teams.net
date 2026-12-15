@@ -260,7 +260,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             if (downloadUrl is null && contentUrl is not null)
             {
-                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, cancellationToken);
+                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, route: null, span: null, cancellationToken);
             }
 
             return OpenPersonalFileStreamAsync(downloadUrl, contentType, priorFetchSucceeded, NoSharePointCredential, tenantId: null, teamsTurn: true, cancellationToken);
@@ -269,7 +269,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && credential?.Actor == FileActor.AgenticUser && IsGraphRouteOpen(scope))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, route: null, span: null, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
@@ -347,7 +347,20 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new InvalidOperationException("cannot download file: no content URL is available");
         }
 
-        return await OpenGraphFileStreamAsync(sharingLink ?? contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: sharingLink is not null, cancellationToken).ConfigureAwait(false);
+        using Activity? span = AppsTelemetry.Source.StartActivity(AppsTelemetry.Spans.FilesDownload, ActivityKind.Internal);
+        string route = sharingLink is not null ? AppsTelemetry.FilesDownloadRoutes.Link : AppsTelemetry.FilesDownloadRoutes.ContentUrl;
+        span?.SetTag(AppsTelemetry.Tags.FilesDownloadRoute, route);
+
+        try
+        {
+            return await OpenGraphFileStreamAsync(sharingLink ?? contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: sharingLink is not null, route, span, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // No description and no exception event: the message can carry the service's own text.
+            span?.SetStatus(ActivityStatusCode.Error);
+            throw;
+        }
     }
 
     private static readonly char[] AsciiWhitespace = [' ', '\t', '\n', '\v', '\f', '\r'];
@@ -592,6 +605,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="credential">Credential used for the Graph fetch.</param>
     /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
     /// <param name="isSharingLink">Whether <paramref name="sharingUrl"/> is the file's sharing link, whose encoded form is replaced by <c>u!redacted</c> in the returned stream's source URL.</param>
+    /// <param name="route">The <see cref="AppsTelemetry.Tags.FilesDownloadRoute"/> value recorded for the request, or <c>null</c> to record nothing.</param>
+    /// <param name="span">The download's span, which gets the request's tags.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
         Uri sharingUrl,
@@ -599,10 +614,18 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         GraphCredential? credential,
         string? prefer,
         bool isSharingLink,
+        string? route,
+        Activity? span,
         CancellationToken cancellationToken)
     {
+        // Only the agentic user's read checks before acquiring and sending, so the obsolete overloads keep their behavior.
+        if (route is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
         FileActor? actor = credential?.Actor;
-        (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, cancellationToken).ConfigureAwait(false);
+        (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, stopsOnCancel: route is not null, cancellationToken).ConfigureAwait(false);
 
         if (unexpectedActivity)
         {
@@ -638,15 +661,38 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             request.Headers.TryAddWithoutValidation("Prefer", prefer);
         }
 
-        HttpResponseMessage response = await _httpClient
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        // Acquiring the token can take a network round trip, so a caller that gave up meanwhile is not sent the request.
+        if (route is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
 
-        EnsureFinalHopIsHttps(response);
+        HttpResponseMessage response;
 
         try
         {
-            int status = (int)response.StatusCode;
+            response = await _httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (route is not null)
+        {
+            // No response, so the counter says whether the caller gave up or the request failed on the way.
+            string networkReason = ex is OperationCanceledException && cancellationToken.IsCancellationRequested
+                ? AppsTelemetry.FilesDownloadErrorReasons.Cancelled
+                : AppsTelemetry.FilesDownloadErrorReasons.Network;
+            RecordGraphRequest(route, span, status: null, networkReason, errorCode: null);
+            throw;
+        }
+
+        int status = (int)response.StatusCode;
+        string? errorReason = null;
+        string? recordedErrorCode = null;
+
+        try
+        {
+            // A redirect that left https was still sent, so it's counted too.
+            EnsureFinalHopIsHttps(response);
 
             if (status is 401 or 403)
             {
@@ -656,6 +702,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 cancellationToken.ThrowIfCancellationRequested();
                 string? details = ExtractServiceError(body);
                 string? errorCode = ExtractServiceErrorCode(body);
+                errorReason = AppsTelemetry.FilesDownloadErrorReasons.Refused;
+                recordedErrorCode = errorCode;
 
                 // Graph redirected the read, and the host it redirected to refused it.
                 if (status == 401 && actor == FileActor.AgenticUser && AnsweredByAnotherHost(url, response.RequestMessage?.RequestUri))
@@ -672,7 +720,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 string? retryAfter = RetryAfterOf(response);
-                throw new FileDownloadException(DownloadReasonOf(status, retryAfter), status, ExtractServiceErrorCode(body), retryAfter, ExtractServiceError(body));
+                FileDownloadReason reason = DownloadReasonOf(status, retryAfter);
+                errorReason = ErrorReasonTag(reason);
+                recordedErrorCode = ExtractServiceErrorCode(body);
+                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ExtractServiceError(body));
             }
 
             string resolvedContentType = response.Content.Headers.ContentType?.ToString()
@@ -692,6 +743,44 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             response.Dispose();
             throw;
         }
+        finally
+        {
+            if (route is not null)
+            {
+                RecordGraphRequest(route, span, status, errorReason, recordedErrorCode);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Count one Graph request on an agentic user's turn, and put its tags on the download's span.
+    /// <para>The service's error code goes on the span only, because the counter's tags have to stay low-cardinality. Never the URL or a message.</para>
+    /// </summary>
+    private static void RecordGraphRequest(string route, Activity? span, int? status, string? errorReason, string? errorCode)
+    {
+        TagList tags = new() { { AppsTelemetry.Tags.FilesDownloadRoute, route } };
+
+        if (status is not null)
+        {
+            tags.Add(AppsTelemetry.Tags.HttpResponseStatusCode, status);
+        }
+
+        if (errorReason is not null)
+        {
+            tags.Add(AppsTelemetry.Tags.FilesDownloadErrorReason, errorReason);
+        }
+
+        foreach (KeyValuePair<string, object?> tag in tags)
+        {
+            span?.SetTag(tag.Key, tag.Value);
+        }
+
+        if (errorCode is not null)
+        {
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorCode, errorCode);
+        }
+
+        AppsTelemetry.FilesDownloadRequests.Add(1, tags);
     }
 
     /// <summary>Whether a response came from a different host or port than the one requested. An unknown final URL counts as the same host.</summary>
@@ -834,7 +923,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// Resolve a Graph token without throwing.
     /// <para>On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an unrelated exception.</para>
     /// </summary>
-    private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, CancellationToken cancellationToken)
+    private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, bool stopsOnCancel, CancellationToken cancellationToken)
     {
         if (credential is null)
         {
@@ -843,7 +932,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         try
         {
-            string? token = await credential.GetTokenAsync(cancellationToken).ConfigureAwait(false);
+            // On an agentic user's read, a caller who gives up stops the wait even when the credential ignores the token, as on the bot path.
+            Task<string?> pending = credential.GetTokenAsync(cancellationToken);
+            string? token = await (stopsOnCancel ? pending.WaitAsync(cancellationToken) : pending).ConfigureAwait(false);
             return (string.IsNullOrEmpty(token) ? null : token, null, false);
         }
         catch (OperationCanceledException)
