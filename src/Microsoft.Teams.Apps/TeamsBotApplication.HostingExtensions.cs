@@ -162,9 +162,8 @@ public static class TeamsBotApplicationHostingExtensions
         // Bot API and must not reach file storage; each file path sets its own Authorization per request.
         // Redirects are followed by FileRedirectHandler rather than the primary handler, which would drop the caller's
         // Authorization even on a hop back to the same host.
-        // Every header value is redacted in its logs, because its requests can carry the bot's SharePoint token, a
-        // Graph token, or the Bot API token for inline images. .NET 8 logs header values at Trace unless the client
-        // redacts them.
+        // The client writes no log records: no request address, redirect address or header.
+        // A default logger a developer adds back with AddDefaultLogger() writes header names without their values.
         services.AddHttpClient<Files.FileDownloader>()
             .ConfigureHttpClient(static client =>
             {
@@ -176,6 +175,7 @@ public static class TeamsBotApplicationHostingExtensions
             })
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
             .AddHttpMessageHandler(() => new Files.FileRedirectHandler())
+            .RemoveAllLoggers()
             .RedactLoggedHeaders(static _ => true);
 
         services.AddTeamsApiClient(nameof(ApiClient));

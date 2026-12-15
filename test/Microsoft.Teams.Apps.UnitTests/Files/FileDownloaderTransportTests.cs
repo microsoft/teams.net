@@ -116,7 +116,8 @@ public class FileDownloaderTransportTests
     private static ServiceProvider BuildAppContainer(
         HttpMessageHandler handler,
         Action<HttpClientFactoryOptions>? extraConfig = null,
-        ILoggerProvider? logs = null)
+        ILoggerProvider? logs = null,
+        Action<IServiceCollection>? afterRegistration = null)
     {
         ServiceCollection services = new();
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
@@ -135,6 +136,7 @@ public class FileDownloaderTransportTests
             }
         });
         services.AddTeamsBotApplication();
+        afterRegistration?.Invoke(services);
 
         // The name AddHttpClient<FileDownloader>() registers its options under.
         services.Configure<HttpClientFactoryOptions>(nameof(FileDownloader), options =>
@@ -510,23 +512,64 @@ public class FileDownloaderTransportTests
     }
 
     /// <summary>
-    /// The client's header values are redacted in its logs, because its requests can carry the bot's SharePoint token, a
-    /// Graph token, or the Bot API token for inline images. .NET 8 logs them at Trace unless the client redacts them.
+    /// The client writes no log records across a redirect: no request address, redirect address or header value.
     /// </summary>
     [Fact]
-    public async Task DiRegisteredClient_RedactsItsHeaderValuesInItsLogs()
+    public async Task DiRegisteredClient_WritesNoLogRecords_AcrossARedirect()
+    {
+        const string GraphAddress = "https://graph.microsoft.com/v1.0/shares/u!aHR0cHM6Ly9jb250b3NvLnNoYXJlcG9pbnQuY29tL3MvYWJj/driveItem/content";
+        const string HopAddress = "https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=abc&tempauth=hop-query";
+        CapturingLoggerProvider logs = new();
+        RedirectThenOkHandler handler = new(new Uri(HopAddress));
+        using ServiceProvider provider = BuildAppContainer(handler, logs: logs);
+        HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
+        using HttpRequestMessage request = new(HttpMethod.Get, new Uri(GraphAddress));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
+
+        using HttpResponseMessage response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal([new Uri(GraphAddress), new Uri(HopAddress)], handler.Requests);
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("u!aHR0", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("contoso.sharepoint.com", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A developer who adds the default logger back to the client gets header names without their values.
+    /// </summary>
+    [Fact]
+    public async Task DiRegisteredClient_RedactsHeaderValues_WhenADeveloperAddsTheDefaultLoggerBack()
     {
         CapturingLoggerProvider logs = new();
-        using ServiceProvider provider = BuildAppContainer(new RecordingHandler(), logs: logs);
+        using ServiceProvider provider = BuildAppContainer(
+            new RecordingHandler(),
+            logs: logs,
+            afterRegistration: services => services.AddHttpClient<FileDownloader>().AddDefaultLogger());
         HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
         using HttpRequestMessage request = new(HttpMethod.Get, new Uri(DownloadUrl));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
 
         using HttpResponseMessage response = await client.SendAsync(request);
 
-        // The header name is still logged, so this fails if the header logging stops running rather than redacting.
+        // The header name is still logged, so this fails if the logger stops running rather than redacting.
         Assert.Contains(logs.Messages, message => message.Contains("Authorization", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(logs.Messages, message => message.Contains("test-credential", StringComparison.Ordinal));
+    }
+
+    /// <summary>Answers the first request with a 302 to <c>location</c> and every later one with a 200.</summary>
+    private sealed class RedirectThenOkHandler(Uri location) : HttpMessageHandler
+    {
+        public List<Uri?> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request.RequestUri);
+            HttpResponseMessage response = Requests.Count == 1
+                ? new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = location } }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes") };
+            response.RequestMessage = request;
+            return Task.FromResult(response);
+        }
     }
 
     /// <summary>The container the hosting extensions build, with every registration left as shipped, primary handler included.</summary>
