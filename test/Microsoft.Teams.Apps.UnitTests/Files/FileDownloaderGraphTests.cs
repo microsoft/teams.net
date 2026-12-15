@@ -461,6 +461,123 @@ public class FileDownloaderGraphTests
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
+    // ==================== the sharing link read ====================
+
+    private static readonly Uri SharingLink = new("https://contoso.sharepoint.com/:w:/s/abc");
+
+    /// <summary>Answers each request by its host and records what was sent, behind the shipped redirect handler.</summary>
+    private sealed class HostScriptedHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public List<(Uri Url, string? Authorization)> Sent { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Sent.Add((request.RequestUri!, request.Headers.Authorization?.ToString()));
+            HttpResponseMessage response = respond(request);
+            response.RequestMessage = request;
+            return Task.FromResult(response);
+        }
+    }
+
+    private static FileDownloader FollowingRedirects(HostScriptedHandler inner) => new(new HttpClient(new FileRedirectHandler { InnerHandler = inner }));
+
+    private static HttpResponseMessage RedirectTo(string location) => new(HttpStatusCode.Found) { Headers = { Location = new Uri(location) } };
+
+    private static HttpResponseMessage Bytes() => new(HttpStatusCode.OK) { Content = new StringContent("bytes") };
+
+    private static HttpResponseMessage Unauthorized() => new(HttpStatusCode.Unauthorized) { Content = new StringContent("""{"error":{"code":"unauthenticated","message":"Pre-authenticated URLs are disabled."}}""") };
+
+    private const string RedirectRefused = "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs (service said: unauthenticated: Pre-authenticated URLs are disabled.)";
+
+    /// <summary>
+    /// Both ways Graph answers a read, on the sharing link read and on a <c>contentUrl</c> read: a redirect to SharePoint, followed without <c>Authorization</c>, or the bytes directly.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task ReadsTheBytes_WhetherGraphRedirectsOrNot(bool linkRead, bool redirects)
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com" && redirects
+            ? RedirectTo("https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=1&tempauth=hop")
+            : Bytes());
+
+        await using OpenedFileStream opened = await OpenAsync(FollowingRedirects(inner), linkRead ? SharingLink : null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token"));
+
+        Assert.Equal(redirects ? 2 : 1, inner.Sent.Count);
+        Assert.Equal(GraphShare.BuildDriveItemContentUrl(linkRead ? SharingLink : ContentUrl), inner.Sent[0].Url);
+        Assert.Contains("agent-token", inner.Sent[0].Authorization, StringComparison.Ordinal);
+        if (redirects)
+        {
+            Assert.Equal("contoso.sharepoint.com", inner.Sent[1].Url.Host);
+            Assert.Null(inner.Sent[1].Authorization);
+        }
+    }
+
+    /// <summary>A sharing link read reports the Graph address with the encoded link replaced by <c>u!redacted</c>, under the credential's Graph root; a <c>contentUrl</c> read reports its real address.</summary>
+    [Fact]
+    public async Task RedactsTheLinkInTheSourceUrl_UnderACustomGraphRoot()
+    {
+        Uri root = new("https://graph.microsoft.us");
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream link = await OpenAsync(DownloaderFor(handler), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token", root));
+        await using OpenedFileStream content = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token", root));
+
+        Assert.Equal(GraphShare.BuildDriveItemContentUrl(SharingLink, root), handler.Calls[0].Url);
+        Assert.Equal("https://graph.microsoft.us/v1.0/shares/u!redacted/driveItem/content", link.SourceUrl.OriginalString);
+        Assert.Equal(GraphShare.BuildDriveItemContentUrl(ContentUrl, root), content.SourceUrl);
+    }
+
+    /// <summary>A 401 from the host Graph redirected to says the redirect was refused; the status, identity and the service's own text are kept.</summary>
+    [Theory]
+    [InlineData("https://contoso.sharepoint.com/download")]
+    [InlineData("https://graph.microsoft.com:8443/download")]
+    public async Task SaysTheRedirectWasRefused_OnA401FromAnotherHost(string redirectTo)
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri!.AbsolutePath.StartsWith("/v1.0/", StringComparison.Ordinal) ? RedirectTo(redirectTo) : Unauthorized());
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal(RedirectRefused, error.Message);
+        Assert.Equal(401, error.Status);
+        Assert.Equal(FileActor.AgenticUser, error.Actor);
+        Assert.Equal("unauthenticated: Pre-authenticated URLs are disabled.", error.Details);
+    }
+
+    /// <summary>An app credential's read through the obsolete public overload, redirected to another host and refused, keeps the access guidance, since the refused-redirect wording names the agentic user.</summary>
+    [Fact]
+    public async Task KeepsTheAccessGuidance_ForAnAppCredentialsRefusedRedirect()
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com" ? RedirectTo("https://contoso.sharepoint.com/download") : Unauthorized());
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenPublicAsync(FollowingRedirects(inner), null, ContentUrl, Credential(FileActor.App, "app-token")));
+
+        Assert.DoesNotContain("redirect to SharePoint was refused", error.Message, StringComparison.Ordinal);
+        Assert.Equal(401, error.Status);
+        Assert.Equal(FileActor.App, error.Actor);
+    }
+
+    /// <summary>A 401 from Graph itself, or after a redirect that stays on Graph's host and port, keeps the access guidance.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeepsTheAccessGuidance_OnA401FromGraphsOwnHost(bool redirectsOnGraph)
+    {
+        HostScriptedHandler inner = new(r => redirectsOnGraph && r.RequestUri!.AbsolutePath.StartsWith("/v1.0/", StringComparison.Ordinal)
+            ? RedirectTo("https://graph.microsoft.com/elsewhere")
+            : Unauthorized());
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.DoesNotContain("redirect to SharePoint was refused", error.Message, StringComparison.Ordinal);
+        Assert.Equal(401, error.Status);
+    }
+
     // ==================== the Graph route outside personal scope ====================
 
     [Theory]
@@ -578,6 +695,19 @@ public class FileDownloaderGraphTests
 
         Assert.Equal(3, handler.Prefers.Count);
         Assert.All(handler.Prefers, Assert.Empty);
+    }
+
+    /// <summary>The obsolete public overload's Graph reads report their real address, since they never read a sharing link.</summary>
+    [Fact]
+    public async Task ReportsTheRealAddress_OnAPublicOverloadGraphRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream app = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, App(handler));
+        await using OpenedFileStream agentic = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), ConversationType.GroupChat);
+
+        Assert.Equal(GraphShare.BuildDriveItemContentUrl(ContentUrl), app.SourceUrl);
+        Assert.Equal(GraphShare.BuildDriveItemContentUrl(ContentUrl), agentic.SourceUrl);
     }
 
     /// <summary>

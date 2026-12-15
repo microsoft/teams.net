@@ -85,10 +85,10 @@ public sealed class IncomingFile
     /// </summary>
     public object? Raw { get; init; }
 
-    /// <summary>Short-lived download URL (personal scope), used as is. Scope-dependent rather than universal, so it stays an initializer: the Graph path keys off <see cref="ContentUrl"/> instead.</summary>
+    /// <summary>Short-lived download URL (personal scope), used as is. On an agentic user's turn, the file's sharing link when it is one. Scope-dependent rather than universal, so it stays an initializer.</summary>
     internal Uri? DownloadUrl { get; init; }
 
-    /// <summary>The tenant to acquire the SharePoint token for <see cref="DownloadUrl"/> in, from the attachment.</summary>
+    /// <summary>The tenant to acquire the SharePoint token for <see cref="DownloadUrl"/> in, from the attachment. On an agentic user's turn, a card that names a tenant is a bot's file card, so its <see cref="DownloadUrl"/> is not read as a sharing link.</summary>
     internal string? TenantId { get; init; }
 
     /// <summary>Graph credential for the current actor, resolved at fetch time rather than captured here.</summary>

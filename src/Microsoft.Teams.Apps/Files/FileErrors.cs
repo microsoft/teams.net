@@ -481,12 +481,13 @@ public class FileAccessException : FileException
     {
     }
 
-    /// <summary>A refusal of a download URL that wasn't known to have expired, carrying SharePoint's error code, when it gave one, as <see cref="ErrorCode"/>.</summary>
-    private FileAccessException(string message, int status, FileActor actor, string? errorCode) : base(message)
+    /// <summary>A refusal with its own message, carrying the service's error code and text, when it gave them, as <see cref="ErrorCode"/> and <see cref="Details"/>.</summary>
+    private FileAccessException(string message, int status, FileActor actor, string? errorCode, string? details = null) : base(message)
     {
         Status = status;
         Actor = actor;
         ErrorCode = errorCode;
+        Details = details;
     }
 
     /// <summary>
@@ -508,6 +509,17 @@ public class FileAccessException : FileException
             status,
             FileActor.App,
             errorCode);
+    }
+
+    /// <summary>
+    /// Graph redirected the read and the host it redirected to answered <c>401</c>.
+    /// <para>The message never names the URL.</para>
+    /// </summary>
+    /// <param name="details">What the storage service said, already truncated.</param>
+    internal static FileAccessException RedirectRefused(string? details)
+    {
+        string message = "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs";
+        return new FileAccessException(string.IsNullOrEmpty(details) ? message : $"{message} (service said: {details})", 401, FileActor.AgenticUser, errorCode: null, details);
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with a specified error message. <see cref="Status"/> is left <c>0</c>.</summary>

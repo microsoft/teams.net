@@ -37,7 +37,10 @@ public sealed class OpenedFileStream : Stream
         _response = response;
     }
 
-    /// <summary>The URL the bytes were actually fetched from.</summary>
+    /// <summary>
+    /// The URL the bytes were fetched from.
+    /// <para>On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced by <c>u!redacted</c>.</para>
+    /// </summary>
     public Uri SourceUrl { get; }
 
     /// <summary>MIME type resolved from the response, falling back to the incoming file's.</summary>
@@ -182,6 +185,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         => scope == ConversationType.Personal || scope == ConversationType.GroupChat || scope == ConversationType.Channel;
 
     /// <summary>Open a byte stream for an inbound file through its pre-authorized download URL. Only <c>personal</c> opens this way, and every other scope throws <see cref="FileScopeNotSupportedException"/>: the Graph route that serves an agentic user's <c>groupChat</c> and <c>channel</c> files needs the <c>contentUrl</c> and credential that only the full overload takes. A download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token.
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para></summary>
     [Obsolete(ObsoleteOpenFileStreamMessage, DiagnosticId = ObsoleteOpenFileStreamDiagnosticId)]
     public Task<OpenedFileStream> OpenFileStreamAsync(
@@ -195,6 +199,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for an inbound file, resolving it through Microsoft Graph when the pre-authorized download URL is absent.
     /// <para><c>personal</c> takes either route. In <c>groupChat</c> and <c>channel</c>, a file is read only through Graph, and only on an agentic user's turn, with that agentic user's credential. A <c>personal</c> download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para>
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
@@ -220,6 +225,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
     /// Every other file opens as the overload without <paramref name="attachmentStyle"/> describes.
     /// A <c>personal</c> download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token.</para>
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para>
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
@@ -254,7 +260,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             if (downloadUrl is null && contentUrl is not null)
             {
-                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken);
+                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, cancellationToken);
             }
 
             return OpenPersonalFileStreamAsync(downloadUrl, contentType, priorFetchSucceeded, NoSharePointCredential, tenantId: null, teamsTurn: true, cancellationToken);
@@ -263,7 +269,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && credential?.Actor == FileActor.AgenticUser && IsGraphRouteOpen(scope))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
@@ -272,10 +278,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for a file from <c>context.Files</c>.
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
-    /// On an agentic user's turn, a file is read as that user through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and otherwise by its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
-    /// <param name="downloadUrl">Short-lived download URL (personal scope). Not used on an agentic user's turn.</param>
+    /// <param name="downloadUrl">Short-lived download URL (personal scope). On an agentic user's turn, the file's sharing link when it is one.</param>
     /// <param name="contentUrl">Browsable URL to the item, used to read it through Graph on an agentic user's turn. For an inline image, it is the image's Bot API location instead.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="priorFetchSucceeded">Whether an earlier fetch through the same handle already succeeded.</param>
@@ -283,7 +289,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="attachmentStyle">How the file was attached; see <see cref="AttachmentStyle"/>. Defaults to <c>file</c>.</param>
     /// <param name="botApiCredential">Credential used for inline images. Absent means inline images cannot be downloaded.</param>
     /// <param name="sharePointCredential">Credential for a personal file's download URL: the bot's on a bot turn, or the agentic app instance's own on an agentic app instance's turn. An agentic user's turn, or a recipient with an agentic ID but no agentic app ID, has none, and the bot's token is never sent in place of an agentic app instance's: only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request.</param>
-    /// <param name="tenantId">The tenant to acquire the SharePoint token for the download URL in, from the attachment. When absent, the credential's conversation tenant is used.</param>
+    /// <param name="tenantId">The tenant to acquire the SharePoint token for the download URL in, from the attachment. When absent, the credential's conversation tenant is used. On an agentic user's turn, a card that names a tenant is a bot's file card, so its <paramref name="downloadUrl"/> is not read as a sharing link.</param>
     /// <param name="teamsTurn">Whether the turn is from Teams. When <c>false</c>, says why there's no SharePoint credential.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     internal Task<OpenedFileStream> OpenIncomingFileStreamAsync(
@@ -313,7 +319,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 throw new FileScopeNotSupportedException(scope);
             }
 
-            return OpenAgenticFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+            return OpenAgenticFileStreamAsync(contentUrl, SharingLinkOf(downloadUrl, tenantId), contentType, credential, cancellationToken);
         }
 
         if (scope == ConversationType.Personal)
@@ -325,12 +331,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     }
 
     /// <summary>
-    /// Read a file on an agentic user's turn, through Graph via its <c>contentUrl</c>, as the agentic user.
+    /// Read a file on an agentic user's turn, through Graph by its sharing link or its <c>contentUrl</c>, as the agentic user.
     /// <para>No SharePoint token is requested or sent here.</para>
     /// <para>A file with no <c>contentUrl</c> throws <see cref="InvalidOperationException"/>.</para>
     /// </summary>
     private async Task<OpenedFileStream> OpenAgenticFileStreamAsync(
         Uri? contentUrl,
+        Uri? sharingLink,
         string? contentType,
         GraphCredential credential,
         CancellationToken cancellationToken)
@@ -340,7 +347,25 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new InvalidOperationException("cannot download file: no content URL is available");
         }
 
-        return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, cancellationToken).ConfigureAwait(false);
+        return await OpenGraphFileStreamAsync(sharingLink ?? contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: sharingLink is not null, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static readonly char[] AsciiWhitespace = [' ', '\t', '\n', '\v', '\f', '\r'];
+
+    /// <summary>
+    /// The sharing link an agentic user's file is read by, or <c>null</c> when the card has none.
+    /// <para>The card's <c>downloadUrl</c> is a sharing link when, after trimming ASCII whitespace, it starts with <c>https://</c> in any letter case.</para>
+    /// <para>A card that names a tenant is a bot's file card, whose <c>downloadUrl</c> is not a sharing link.</para>
+    /// </summary>
+    internal static Uri? SharingLinkOf(Uri? downloadUrl, string? tenantId)
+    {
+        if (!string.IsNullOrEmpty(tenantId?.Trim(AsciiWhitespace)))
+        {
+            return null;
+        }
+
+        string link = downloadUrl?.OriginalString.Trim(AsciiWhitespace) ?? string.Empty;
+        return link.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(link, UriKind.Absolute, out Uri? uri) ? uri : null;
     }
 
     private async Task<OpenedFileStream> OpenPersonalFileStreamAsync(
@@ -566,12 +591,14 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="credential">Credential used for the Graph fetch.</param>
     /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
+    /// <param name="isSharingLink">Whether <paramref name="sharingUrl"/> is the file's sharing link, whose encoded form is replaced by <c>u!redacted</c> in the returned stream's source URL.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
         Uri sharingUrl,
         string? contentType,
         GraphCredential? credential,
         string? prefer,
+        bool isSharingLink,
         CancellationToken cancellationToken)
     {
         FileActor? actor = credential?.Actor;
@@ -625,10 +652,15 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             {
                 // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies.
                 // Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-                throw new FileAccessException(
-                    status,
-                    actor,
-                    await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false));
+                string? details = await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false);
+
+                // Graph redirected the read, and the host it redirected to refused it.
+                if (status == 401 && actor == FileActor.AgenticUser && AnsweredByAnotherHost(url, response.RequestMessage?.RequestUri))
+                {
+                    throw FileAccessException.RedirectRefused(details);
+                }
+
+                throw new FileAccessException(status, actor, details);
             }
 
             if (!response.IsSuccessStatusCode)
@@ -646,7 +678,11 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
 
-            return new OpenedFileStream(stream, url, resolvedContentType, response);
+            Uri sourceUrl = isSharingLink
+                ? new Uri(url.OriginalString.Replace(GraphShare.EncodeSharingUrl(sharingUrl.OriginalString), "u!redacted", StringComparison.Ordinal))
+                : url;
+
+            return new OpenedFileStream(stream, sourceUrl, resolvedContentType, response);
         }
         catch
         {
@@ -654,6 +690,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw;
         }
     }
+
+    /// <summary>Whether a response came from a different host or port than the one requested. An unknown final URL counts as the same host.</summary>
+    private static bool AnsweredByAnotherHost(Uri requested, Uri? answered)
+        => answered is not null && !string.Equals(answered.Authority, requested.Authority, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether <paramref name="url"/> is under <paramref name="serviceUrl"/>: both https, the same origin, and a path starting with the service URL's path.
