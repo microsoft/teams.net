@@ -10,7 +10,7 @@ namespace Microsoft.Teams.Apps.Files;
 /// <summary>
 /// Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
 /// <para>Lets a caller catch those with one <c>catch</c> clause, so a new one can be added without callers changing. Every <c>401</c> or <c>403</c> on a file download is one of these.</para>
-/// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and a read through Graph or an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
+/// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL, or a read through Graph, that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
 /// </summary>
 public class FileException : Exception
 {
@@ -226,6 +226,7 @@ public enum FileDownloadReason
 /// <summary>
 /// Raised when a request to a download URL was sent and got a status that isn't a success, other than a <c>401</c> or <c>403</c>. Those throw <see cref="FileUrlExpiredException"/> when the download URL is known to have expired, or <see cref="FileAccessException"/> otherwise.
 /// <para>Derives from <see cref="HttpRequestException"/>, and <see cref="HttpRequestException.StatusCode"/> is set. A <c>404</c>, <c>429</c>, or other error status threw <see cref="HttpRequestException"/> before, so an existing <c>catch (HttpRequestException)</c> still catches it. Like those, it isn't a <see cref="FileException"/>.</para>
+/// <para>A read through Graph whose status isn't a success, other than a <c>401</c> or <c>403</c>, also throws <see cref="FileDownloadException"/>.</para>
 /// <para>Network failures aren't wrapped. They surface as the HTTP client's own exception.</para>
 /// </summary>
 public class FileDownloadException : HttpRequestException
@@ -242,6 +243,9 @@ public class FileDownloadException : HttpRequestException
     /// <summary>The <c>Retry-After</c> header's value, either seconds or an HTTP date, when it was given.</summary>
     public string? RetryAfter { get; }
 
+    /// <summary>What the service said, verbatim and truncated, on a Graph read. Also appended to the message.</summary>
+    public string? Details { get; }
+
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with the reason, the response's status, the service's error code and the <c>Retry-After</c> value.</summary>
     /// <param name="reason">Why the request failed.</param>
     /// <param name="status">The response's HTTP status.</param>
@@ -252,12 +256,29 @@ public class FileDownloadException : HttpRequestException
         int status,
         string? errorCode = null,
         string? retryAfter = null)
-        : base(DefaultMessage(reason, status, errorCode, retryAfter), null, (HttpStatusCode)status)
+        : this(reason, status, errorCode, retryAfter, details: null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with what the service said, appended to the message.</summary>
+    internal FileDownloadException(
+        FileDownloadReason reason,
+        int status,
+        string? errorCode,
+        string? retryAfter,
+        string? details)
+        : base(
+            string.IsNullOrEmpty(details)
+                ? DefaultMessage(reason, status, errorCode, retryAfter)
+                : $"{DefaultMessage(reason, status, errorCode, retryAfter)} (service said: {details})",
+            null,
+            (HttpStatusCode)status)
     {
         Reason = reason;
         Status = status;
         ErrorCode = errorCode;
         RetryAfter = retryAfter;
+        Details = details;
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
@@ -278,7 +299,8 @@ public class FileDownloadException : HttpRequestException
     {
     }
 
-    // Says what the failure means. Never the URL or the response body: telemetry records this message on the download span.
+    // Says what the failure means. Never the URL or the response body: telemetry records a download URL read's message on the download span.
+    // A Graph read appends the service's text from Details in the internal constructor.
     // CS8524 is suppressed as in FileException.DescribeActor, so a new reason fails the build here rather than falling into a default arm.
 #pragma warning disable CS8524
     private static string DefaultMessage(FileDownloadReason reason, int status, string? errorCode, string? retryAfter)

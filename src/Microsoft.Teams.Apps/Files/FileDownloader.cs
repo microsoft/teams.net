@@ -622,11 +622,11 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             if (!response.IsSuccessStatusCode)
             {
-                // Carry Graph's own text and name the identity, as the 401/403 arm does.
-                // An unexpected status here is often diagnosable only from the service message, so dropping it leaves a bare status code.
-                string? details = await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false);
-                string message = $"failed to download file through Graph as '{actor}': {status} {response.ReasonPhrase}".Trim();
-                throw new HttpRequestException(string.IsNullOrEmpty(details) ? message : $"{message} ({details})");
+                // An unexpected status here is often diagnosable only from the service message, so Graph's own text is carried as the 401/403 arm does.
+                string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                string? retryAfter = RetryAfterOf(response);
+                throw new FileDownloadException(DownloadReasonOf(status, retryAfter), status, ExtractServiceErrorCode(body), retryAfter, ExtractServiceError(body));
             }
 
             string resolvedContentType = response.Content.Headers.ContentType?.ToString()
@@ -971,7 +971,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
     }
 
-    /// <summary>Why a request whose status isn't a success failed, for any status other than a <c>401</c> or <c>403</c> on a download URL.</summary>
+    /// <summary>Why a request whose status isn't a success failed, for any status other than a <c>401</c> or <c>403</c> on a download URL or a Graph read.</summary>
     private static FileDownloadReason DownloadReasonOf(int status, string? retryAfter)
     {
         if (status == 404)

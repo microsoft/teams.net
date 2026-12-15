@@ -271,20 +271,160 @@ public class FileDownloaderGraphTests
         Assert.Contains("the agentic user", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task NamesTheIdentity_AndCarriesTheServiceMessage_OnAStatusItDoesNotMap()
+    /// <summary>Answers every request with one status, body and optional <c>Retry-After</c>.</summary>
+    private sealed class StatusHandler(HttpStatusCode status, string? body, string? retryAfter = null, Func<Stream>? bodyStream = null, string mediaType = "application/json") : HttpMessageHandler
     {
-        // A status outside 401/403 is not a typed reason, so the only diagnosis a caller gets is what the service
-        // said and who was refused. An identity with no provisioned drive is the case that makes this matter,
-        // because Graph answers the drive lookup rather than the sharing token and the message is the only tell.
-        RecordingHandler handler = new((HttpStatusCode.NotFound, """{"error":{"code":"ResourceNotFound","message":"Unable to retrieve user's mysite URL."}}"""));
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = new(status)
+            {
+                Content = bodyStream is not null ? new StreamContent(bodyStream()) : new StringContent(body ?? string.Empty, Encoding.UTF8, mediaType),
+                RequestMessage = request,
+            };
 
-        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(
-            () => OpenAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler)));
+            if (retryAfter is not null)
+            {
+                response.Headers.TryAddWithoutValidation("Retry-After", retryAfter);
+            }
 
-        Assert.Contains("AgenticUser", error.Message, StringComparison.Ordinal);
-        Assert.Contains("404", error.Message, StringComparison.Ordinal);
-        Assert.Contains("mysite", error.Message, StringComparison.Ordinal);
+            return Task.FromResult(response);
+        }
+    }
+
+    private const string GraphErrorBody = """{"error":{"code":"itemNotFound","message":"The resource could not be found."}}""";
+
+    /// <summary>
+    /// An agentic user's Graph read that fails with a status other than 401 or 403 throws the same typed error as the bot's download URL read, with Graph's text as <see cref="FileDownloadException.Details"/> and in the message.
+    /// It is still an <see cref="HttpRequestException"/>, so existing catches keep working.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, null, FileDownloadReason.NotFound)]
+    [InlineData(HttpStatusCode.TooManyRequests, null, FileDownloadReason.Throttled)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "30", FileDownloadReason.Throttled)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, null, FileDownloadReason.Failed)]
+    [InlineData(HttpStatusCode.InternalServerError, null, FileDownloadReason.Failed)]
+    [InlineData(HttpStatusCode.BadRequest, null, FileDownloadReason.Failed)]
+    [InlineData(HttpStatusCode.Conflict, null, FileDownloadReason.Failed)]
+    [InlineData(HttpStatusCode.Gone, null, FileDownloadReason.Failed)]
+    public async Task ThrowsFileDownloadException_WithGraphsText_OnAnAgenticUsersGraphRead(HttpStatusCode status, string? retryAfter, FileDownloadReason reason)
+    {
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(status, GraphErrorBody, retryAfter)));
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(downloader, null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal(reason, error.Reason);
+        Assert.Equal((int)status, error.Status);
+        Assert.Equal("itemNotFound", error.ErrorCode);
+        Assert.Equal(retryAfter, error.RetryAfter);
+        Assert.Equal("itemNotFound: The resource could not be found.", error.Details);
+        Assert.EndsWith(" (service said: itemNotFound: The resource could not be found.)", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A body that isn't a Graph error envelope is kept as text, with no error code.</summary>
+    [Fact]
+    public async Task KeepsANonJsonBodyAsDetails_WithNoErrorCode_OnAnAgenticUsersGraphRead()
+    {
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.BadGateway, "upstream unavailable", mediaType: "text/plain")));
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(downloader, null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Null(error.ErrorCode);
+        Assert.Equal("upstream unavailable", error.Details);
+        Assert.Contains("(service said: upstream unavailable)", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A bot's download URL read keeps its message free of the response body and has no <see cref="FileDownloadException.Details"/>.</summary>
+    [Fact]
+    public async Task KeepsTheBodyOutOfABotsDownloadUrlError()
+    {
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.NotFound, GraphErrorBody)));
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(downloader, DownloadUrl, ContentUrl, null));
+
+        // The body was read for its code, so its text was available to the bot path.
+        Assert.Equal("itemNotFound", error.ErrorCode);
+        Assert.Null(error.Details);
+        Assert.DoesNotContain("could not be found", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("service said", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A caller who cancels while the error body is being read gets the cancellation, not a download error.</summary>
+    [Fact]
+    public async Task SurfacesTheCallersCancel_NotADownloadError_WhileTheErrorBodyIsRead()
+    {
+        using CancellationTokenSource cancel = new();
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.NotFound, null, bodyStream: () => new CancelOnReadStream(cancel))));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloader.OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            Credential(FileActor.AgenticUser, "agent-token"),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+    }
+
+    /// <summary>A caller who cancels just as the error body finishes reading gets the cancellation, not a download error.</summary>
+    [Fact]
+    public async Task SurfacesTheCallersCancel_WhenItLandsAsTheErrorBodyFinishes()
+    {
+        using CancellationTokenSource cancel = new();
+        FileDownloader downloader = new(new HttpClient(new StatusHandler(HttpStatusCode.NotFound, null, bodyStream: () => new CancelAtEndStream(cancel, GraphErrorBody))));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloader.OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            Credential(FileActor.AgenticUser, "agent-token"),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+    }
+
+    /// <summary>A body stream that returns <c>text</c>, then cancels the caller's token as it reports the end of the body.</summary>
+    private sealed class CancelAtEndStream(CancellationTokenSource cancel, string text) : MemoryStream(Encoding.UTF8.GetBytes(text))
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await base.ReadAsync(buffer, CancellationToken.None);
+            if (read == 0)
+            {
+                await cancel.CancelAsync();
+            }
+
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <summary>A body stream that cancels the caller's token on its first read, then waits until that cancellation is observed.</summary>
+    private sealed class CancelOnReadStream(CancellationTokenSource cancel) : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await cancel.CancelAsync();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
     // ==================== the Graph route outside personal scope ====================
