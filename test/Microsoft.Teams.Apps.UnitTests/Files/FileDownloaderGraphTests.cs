@@ -29,9 +29,12 @@ public class FileDownloaderGraphTests
 
         public List<(Uri? Url, string? Authorization)> Calls { get; } = [];
 
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls.Add((request.RequestUri, request.Headers.Authorization?.ToString()));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
 
             (HttpStatusCode status, string? body) = _responses[Math.Min(_index++, _responses.Count - 1)];
             HttpResponseMessage response = new(status);
@@ -39,6 +42,10 @@ public class FileDownloaderGraphTests
             if (status == HttpStatusCode.OK)
             {
                 response.Content = new StringContent(body ?? "bytes", Encoding.UTF8, "application/pdf");
+            }
+            else if (status == HttpStatusCode.Found)
+            {
+                response.Headers.Location = new Uri(body!);
             }
             else if (body is not null)
             {
@@ -364,6 +371,66 @@ public class FileDownloaderGraphTests
         Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
         Assert.Contains("agent-token", authorization, StringComparison.Ordinal);
         Assert.Empty(sharePointScopes);
+    }
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task SendsAPreferHeader_OnAnAgenticUsersGraphRead(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
+
+        Assert.Equal(["useGraphUrl"], Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task KeepsTheAgenticUsersTokenAndPrefer_OnARedirectToAnotherGraphUrl()
+    {
+        RecordingHandler handler = new((HttpStatusCode.Found, "https://graph.microsoft.com/v1.0/drives/d/items/i/content"), (HttpStatusCode.OK, null));
+        FileDownloader downloader = new(new HttpClient(new FileRedirectHandler { InnerHandler = handler }));
+
+        await using OpenedFileStream opened = await OpenAsync(downloader, null, ContentUrl, Agentic(handler));
+
+        Assert.Equal(2, handler.Calls.Count);
+        Assert.Contains("/shares/", handler.Calls[0].Url!.OriginalString, StringComparison.Ordinal);
+        Assert.Equal(new Uri("https://graph.microsoft.com/v1.0/drives/d/items/i/content"), handler.Calls[1].Url);
+        Assert.Equal("Bearer agent-token", handler.Calls[1].Authorization);
+        Assert.Equal(["useGraphUrl"], handler.Prefers[1]);
+        Assert.Equal("bytes", await new StreamReader(opened).ReadToEndAsync());
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnAnAppTurnsGraphRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, App(handler));
+
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnABotsDownloadUrlRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, null);
+
+        Assert.Equal(DownloadUrl, Assert.Single(handler.Calls).Url);
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnAnObsoleteOverloadsGraphRead_ForAnAgenticUser()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), ConversationType.GroupChat);
+
+        Assert.Empty(Assert.Single(handler.Prefers));
     }
 
     /// <summary>

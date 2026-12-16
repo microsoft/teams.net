@@ -124,7 +124,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     // Shared by apps built outside DI, where there is no factory to ask. Static so it is created once and never
     // disposed, which is the supported lifetime for a long-lived HttpClient.
     // Built the same way as the DI typed client, so a same-host redirect keeps its Authorization here too.
-    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } });
+    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } })
+    {
+        DefaultRequestHeaders = { { "User-Agent", Core.Http.BotHttpClient.UserAgent } },
+    };
 
     /// <summary>How much of an error body to keep.</summary>
     private const int ErrorBodyLimit = 2048;
@@ -151,6 +154,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     private readonly HttpClient _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
     private readonly ILogger _logger = logger ?? NullLogger<FileDownloader>.Instance;
+
+    /// <summary>The <c>Prefer</c> value sent on Graph reads on an agentic user's turn.</summary>
+    private const string AgenticUserGraphPrefer = "useGraphUrl";
 
     /// <summary>
     /// A downloader backed by a process-wide <see cref="HttpClient"/>, for apps constructed directly rather than through the hosting extensions.
@@ -242,7 +248,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             if (downloadUrl is null && contentUrl is not null)
             {
-                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken);
             }
 
             return OpenPersonalFileStreamAsync(downloadUrl, contentType, priorFetchSucceeded, NoSharePointCredential, tenantId: null, teamsTurn: true, cancellationToken);
@@ -251,7 +257,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && credential?.Actor == FileActor.AgenticUser && IsGraphRouteOpen(scope))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
@@ -328,7 +334,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new InvalidOperationException("cannot download file: no content URL is available");
         }
 
-        return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken).ConfigureAwait(false);
+        return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<OpenedFileStream> OpenPersonalFileStreamAsync(
@@ -553,11 +559,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="sharingUrl">Browsable URL to the item, used as the Graph sharing locator.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="credential">Credential used for the Graph fetch.</param>
+    /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
         Uri sharingUrl,
         string? contentType,
         GraphCredential? credential,
+        string? prefer,
         CancellationToken cancellationToken)
     {
         FileActor? actor = credential?.Actor;
@@ -580,6 +588,11 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         using HttpRequestMessage request = new(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        if (prefer is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Prefer", prefer);
+        }
 
         HttpResponseMessage response = await _httpClient
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
