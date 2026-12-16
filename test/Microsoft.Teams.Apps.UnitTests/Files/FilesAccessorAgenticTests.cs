@@ -25,6 +25,7 @@ public class FilesAccessorAgenticTests
     private const string ContentUrl = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf";
 
     private const string DownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth";
+    private const string SharingLink = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12";
 
     private static readonly GraphCredential AppCredential = new(FileActor.App, _ => Task.FromResult<string?>("app-token"));
 
@@ -56,6 +57,7 @@ public class FilesAccessorAgenticTests
         };
 
     private static FileDownloadInfo WithDownloadUrl() => new() { DownloadUrl = new Uri(DownloadUrl), UniqueId = "odsp-unique-id", FileType = "pdf" };
+    private static FileDownloadInfo WithSharingLink() => new() { DownloadUrl = new Uri(SharingLink), UniqueId = "odsp-unique-id", FileType = "pdf" };
 
     private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal", string? channelId = null)
     {
@@ -100,12 +102,12 @@ public class FilesAccessorAgenticTests
     public async Task ReadsTheSharingLink_AndRedactsItInTheSourceUrl_OnAnAgenticUserTurn(string scope)
     {
         RecordingHandler handler = new();
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithSharingLink())], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
 
         IncomingFile file = Assert.Single(await accessor.ListAsync());
         DownloadedFile downloaded = await file.DownloadAsync();
 
-        Assert.Equal(GraphRead(DownloadUrl), Assert.Single(handler.Calls)!.OriginalString);
+        Assert.Equal(GraphRead(SharingLink), Assert.Single(handler.Calls)!.OriginalString);
         Assert.Equal(RedactedLinkRead, downloaded.SourceUrl.OriginalString);
     }
 
@@ -149,21 +151,34 @@ public class FilesAccessorAgenticTests
     public async Task SkipsTheSharingLink_ForACardThatNamesATenant_OnAnAgenticUserTurn(string tenantId, bool readsTheLink, string scope = "groupChat")
     {
         RecordingHandler handler = new();
-        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = DownloadUrl, tenantId, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = SharingLink, tenantId, uniqueId = "odsp-unique-id", fileType = "pdf" });
         FilesAccessor accessor = new(ActivityWith([attachment], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
 
         await Assert.Single(await accessor.ListAsync()).DownloadAsync();
 
-        Assert.Equal(GraphRead(readsTheLink ? DownloadUrl : ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+        Assert.Equal(GraphRead(readsTheLink ? SharingLink : ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+    }
+
+    /// <summary>A card's raw <c>downloadUrl</c> is checked for <c>tempauth</c> after it's trimmed, so a padded bot URL still reads <c>contentUrl</c> with no link request.</summary>
+    [Fact]
+    public async Task SkipsTheSharingLink_ForAPaddedDownloadUrlThatCarriesTempauth_OnAnAgenticUserTurn()
+    {
+        RecordingHandler handler = new();
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = "\t https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?tempauth=not-a-real-tempauth ", uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal(GraphRead(ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
     }
 
     /// <summary>
-    /// A bot's file card on an agentic user's turn that names no tenant carries the bot's pre-authorized <c>downloadUrl</c>, which Graph refuses as a sharing link, so the file is read through its <c>contentUrl</c> instead.
+    /// A bot's file card on an agentic user's turn that names no tenant and carries no <c>tempauth</c> has a <c>downloadUrl</c> Graph refuses as a sharing link, so the file is read through its <c>contentUrl</c> instead.
     /// </summary>
     [Fact]
     public async Task FallsBackToTheContentUrl_ForABotsFileCardWithNoTenant_OnAnAgenticUserTurn()
     {
-        string botDownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth";
+        string botDownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1";
         List<Uri?> calls = [];
         RefusingLinkHandler handler = new(GraphRead(botDownloadUrl), calls);
         TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = botDownloadUrl, uniqueId = "odsp-unique-id", fileType = "pdf" });

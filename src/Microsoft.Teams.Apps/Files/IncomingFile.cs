@@ -110,6 +110,10 @@ public sealed class IncomingFile
 
     /// <summary>Stream the bytes. Low-level primitive: returns the response body stream directly, single-consumption, not buffered or retained. Use for large files and pipelines (parse-as-you-go, pipe to disk). <see cref="DownloadAsync"/> is built on this. Uncapped: the consumer bounds it by how much it reads. Dispose the returned stream to release the underlying connection.</summary>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
+    /// <remarks>
+    /// On an agentic user's sharing link read, the request address includes the encoded link.
+    /// The SDK's file reads keep it out of their logs, errors and telemetry, but HTTP client traces the app enables (for example OpenTelemetry HttpClient instrumentation) record it.
+    /// </remarks>
     public async Task<Stream> StreamAsync(CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader
@@ -121,6 +125,10 @@ public sealed class IncomingFile
 
     /// <summary>Fetch the whole file and buffer it into a <see cref="DownloadedFile"/> snapshot you own. Lazy and not memoized: calling again re-fetches. If you already hold a <see cref="DownloadedFile"/>, call its <see cref="DownloadedFile.SaveAsAsync"/> rather than this handle's, which would re-fetch.</summary>
     /// <param name="cancellationToken">A token to cancel the download.</param>
+    /// <remarks>
+    /// On an agentic user's sharing link read, the request address includes the encoded link.
+    /// The SDK's file reads keep it out of their logs, errors and telemetry, but HTTP client traces the app enables (for example OpenTelemetry HttpClient instrumentation) record it.
+    /// </remarks>
     public async Task<DownloadedFile> DownloadAsync(CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader
@@ -165,6 +173,10 @@ public sealed class IncomingFile
     /// <summary>Convenience: run <see cref="DownloadAsync"/> then decode the bytes as UTF-8 (or a provided encoding). Re-fetches on each call (no memoized bytes); to read bytes several ways hold one <see cref="DownloadedFile"/> instead. No content-type check; decoding is lossy (invalid bytes become U+FFFD and never throw). For strict or binary-safe reads, use the <see cref="DownloadedFile.Bytes"/> of a <see cref="DownloadAsync"/> result.</summary>
     /// <param name="encoding">Encoding to decode with. Defaults to UTF-8.</param>
     /// <param name="cancellationToken">A token to cancel the download.</param>
+    /// <remarks>
+    /// On an agentic user's sharing link read, the request address includes the encoded link.
+    /// The SDK's file reads keep it out of their logs, errors and telemetry, but HTTP client traces the app enables (for example OpenTelemetry HttpClient instrumentation) record it.
+    /// </remarks>
     public async Task<string> TextAsync(Encoding? encoding = null, CancellationToken cancellationToken = default)
     {
         DownloadedFile downloaded = await DownloadAsync(cancellationToken).ConfigureAwait(false);
@@ -174,6 +186,10 @@ public sealed class IncomingFile
     /// <summary>Stream the bytes straight to a local file path, so saving a large file never materializes it in memory.</summary>
     /// <param name="path">Destination file path.</param>
     /// <param name="cancellationToken">A token to cancel the download or write.</param>
+    /// <remarks>
+    /// On an agentic user's sharing link read, the request address includes the encoded link.
+    /// The SDK's file reads keep it out of their logs, errors and telemetry, but HTTP client traces the app enables (for example OpenTelemetry HttpClient instrumentation) record it.
+    /// </remarks>
     public async Task SaveAsAsync(string path, CancellationToken cancellationToken = default)
     {
         OpenedFileStream opened = await _downloader

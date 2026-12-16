@@ -923,6 +923,25 @@ public class FileDownloaderGraphTests
         Assert.Equal("itemNotFound: " + message, error.Details);
     }
 
+    /// <summary>A <c>downloadUrl</c> with a <c>tempauth</c> query parameter, in any letter case, is a bot's file card: the <c>contentUrl</c> is read with no link request and no warning. <c>tempauth</c> in the path, the fragment or a value doesn't count.</summary>
+    [Theory]
+    [InlineData("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=v1.abc", false)]
+    [InlineData("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?TempAuth=", false)]
+    [InlineData("https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?tempauth", false)]
+    [InlineData("https://contoso.sharepoint.com/sites/a/tempauth/report.docx", true)]
+    [InlineData("https://contoso.sharepoint.com/sites/a/report.docx#tempauth=v1", true)]
+    [InlineData("https://contoso.sharepoint.com/sites/a/report.docx?x=tempauth", true)]
+    public async Task ReadsTheContentUrl_ForADownloadUrlWithTempauth(string downloadUrl, bool readsTheLink)
+    {
+        HostScriptedHandler inner = new(_ => Bytes());
+        WarningLogger logger = new();
+
+        await using OpenedFileStream opened = await OpenAsync(new FileDownloader(new HttpClient(inner), logger), new Uri(downloadUrl), ContentUrl, Credential(FileActor.AgenticUser, "agent-token"));
+
+        Assert.Equal(readsTheLink ? GraphShare.BuildDriveItemContentUrl(new Uri(downloadUrl)) : ContentUrlRead, Assert.Single(inner.Sent).Url);
+        Assert.Empty(logger.Warnings);
+    }
+
     /// <summary>A link read error without a code says only its status in the suffix.</summary>
     [Fact]
     public async Task SaysOnlyTheStatus_WhenTheLinkErrorHasNoCode()

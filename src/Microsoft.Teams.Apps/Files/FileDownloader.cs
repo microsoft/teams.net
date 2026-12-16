@@ -435,9 +435,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     private static readonly char[] AsciiWhitespace = [' ', '\t', '\n', '\v', '\f', '\r'];
 
     /// <summary>
-    /// The sharing link an agentic user's file is read by, or <c>null</c> when the card has none.
-    /// <para>The card's <c>downloadUrl</c> is a sharing link when, after trimming ASCII whitespace, it starts with <c>https://</c> in any letter case.</para>
-    /// <para>A card that names a tenant is a bot's file card, whose <c>downloadUrl</c> is not a sharing link.</para>
+    /// The sharing link an agentic user's file is read by: the card's trimmed <paramref name="downloadUrl"/>, when it starts with <c>https://</c> in any letter case.
+    /// A bot's file card has none: one that names a tenant, or whose <paramref name="downloadUrl"/> has a <c>tempauth</c> parameter.
+    /// Its file is read by <see cref="IncomingFile.ContentUrl"/>.
     /// </summary>
     internal static Uri? SharingLinkOf(Uri? downloadUrl, string? tenantId)
     {
@@ -447,7 +447,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
 
         string link = downloadUrl?.OriginalString.Trim(AsciiWhitespace) ?? string.Empty;
-        return link.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(link, UriKind.Absolute, out Uri? uri) ? uri : null;
+        return link.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(link, UriKind.Absolute, out Uri? uri) && !IsPreAuthorizedUrl(uri) ? uri : null;
     }
 
     private async Task<OpenedFileStream> OpenPersonalFileStreamAsync(
