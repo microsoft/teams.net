@@ -245,7 +245,7 @@ public class FileDownloadException : HttpRequestException
 
     /// <summary>
     /// What the service said, truncated, on a Graph read.
-    /// Any address on the read URL's host and any <c>u!</c> encoded link in it are replaced by <c>redacted</c>.
+    /// Any address on the read URL's host or on the host that answered, and any <c>u!</c> encoded link in it, are replaced by <c>redacted</c>.
     /// Also appended to the message.
     /// </summary>
     public string? Details { get; }
@@ -470,7 +470,7 @@ public class FileAccessException : FileException
 
     /// <summary>
     /// What the storage service itself said, truncated, when it said anything.
-    /// On a Graph read, any address on the read URL's host and any <c>u!</c> encoded link in it are replaced by <c>redacted</c>.
+    /// On a Graph read, any address on the read URL's host or on the host that answered, and any <c>u!</c> encoded link in it, are replaced by <c>redacted</c>.
     /// <para>A <c>403</c> covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with <c>403</c>, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.</para>
     /// </summary>
     public string? Details { get; }

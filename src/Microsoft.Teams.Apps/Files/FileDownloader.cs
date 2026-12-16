@@ -769,7 +769,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 // Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
                 string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                string? details = ServiceTextOf(body, sharingUrl);
+                string? details = ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri);
                 string? errorCode = ExtractServiceErrorCode(body);
                 errorReason = AppsTelemetry.FilesDownloadErrorReasons.Refused;
                 recordedErrorCode = errorCode;
@@ -792,7 +792,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 FileDownloadReason reason = DownloadReasonOf(status, retryAfter);
                 errorReason = ErrorReasonTag(reason);
                 recordedErrorCode = ExtractServiceErrorCode(body);
-                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ServiceTextOf(body, sharingUrl));
+                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri));
             }
 
             string resolvedContentType = response.Content.Headers.ContentType?.ToString()
@@ -854,9 +854,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     /// <summary>
     /// The service's text from an error body.
-    /// Any address on the host of <paramref name="link"/>, the URL the read encoded, and any encoded sharing link are replaced by <c>redacted</c>.
+    /// Any address on the host of <paramref name="link"/>, the URL the read encoded, or of <paramref name="answeredBy"/>, the URL that answered after any redirect, and any encoded sharing link are replaced by <c>redacted</c>.
     /// </summary>
-    private static string? ServiceTextOf(string? body, Uri link)
+    private static string? ServiceTextOf(string? body, Uri link, Uri? answeredBy)
     {
         string? text = ExtractServiceError(body);
         if (string.IsNullOrEmpty(text))
@@ -866,17 +866,23 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         try
         {
-            string encoded = EncodedSharingLink.Replace(text, "redacted");
-            if (!link.IsAbsoluteUri)
+            string redacted = EncodedSharingLink.Replace(text, "redacted");
+
+            foreach (Uri url in answeredBy is null ? [link] : new[] { link, answeredBy })
             {
-                return encoded;
+                if (!url.IsAbsoluteUri)
+                {
+                    continue;
+                }
+
+                // The host as a browser's URL parser gives it: lowercase, an international name in punycode, an IPv6 address in brackets.
+                string host = url.HostNameType == UriHostNameType.IPv6 ? url.Host : url.IdnHost;
+
+                // A slash may arrive JSON-escaped when the body was too long to parse.
+                redacted = Regex.Replace(redacted, @"https?:\\?/\\?/" + Regex.Escape(host) + @"[^\s""<>]*", "redacted", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
             }
 
-            // The host as a browser's URL parser gives it: lowercase, an international name in punycode, an IPv6 address in brackets.
-            string host = link.HostNameType == UriHostNameType.IPv6 ? link.Host : link.IdnHost;
-
-            // A slash may arrive JSON-escaped when the body was too long to parse.
-            return Regex.Replace(encoded, @"https?:\\?/\\?/" + Regex.Escape(host) + @"[^\s""<>]*", "redacted", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+            return redacted;
         }
         catch (RegexMatchTimeoutException)
         {

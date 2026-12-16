@@ -923,6 +923,23 @@ public class FileDownloaderGraphTests
         Assert.Equal("itemNotFound: The Web application at redacted could not be found.", error.Details);
     }
 
+    /// <summary>When Graph redirects the read to another host that refuses it, an address on that host in its text is redacted too.</summary>
+    [Fact]
+    public async Task KeepsTheRedirectHostsAddressOutOfTheText()
+    {
+        Uri contentUrl = new("https://fabrikam.sharepoint.com/personal/a/Documents/report.pdf");
+        const string storage = "https://contoso-my.sharepoint.com/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-secret";
+        HostScriptedHandler inner = new(r => r.RequestUri!.Host == "graph.microsoft.com"
+            ? RedirectTo(storage)
+            : new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "unauthenticated", message = $"Access to {storage} was denied." } }), Encoding.UTF8, "application/json") });
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), null, contentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("unauthenticated: Access to redacted was denied.", error.Details);
+        Assert.DoesNotContain("not-a-real-secret", error.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>A relative <c>contentUrl</c> that Graph refuses with text still throws the typed error, with its encoded links redacted.</summary>
     [Fact]
     public async Task ThrowsTheTypedError_ForARelativeContentUrlThatGraphRefuses()
