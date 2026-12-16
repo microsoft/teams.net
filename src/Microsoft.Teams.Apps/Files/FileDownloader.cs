@@ -170,7 +170,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// The <c>Prefer</c> value sent on every Graph read on an agentic user's turn.
     /// <para><c>redeemSharingLink</c> asks Graph to redeem a sharing link for the agentic user.</para>
-    /// <para><c>useGraphUrl</c> asks Graph to return the bytes itself instead of redirecting, where the tenant supports it.</para>
+    /// <para><c>useGraphUrl</c> asks Graph to keep the download on a Graph address rather than redirecting to SharePoint, where the tenant supports it.</para>
     /// <para>Redeeming adds the agentic user to the file's access list.</para>
     /// <para>Graph ignores either value where it does not apply.</para>
     /// </summary>

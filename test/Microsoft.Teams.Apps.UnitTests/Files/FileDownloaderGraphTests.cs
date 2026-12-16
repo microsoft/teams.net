@@ -529,7 +529,7 @@ public class FileDownloaderGraphTests
     private const string RedirectRefused = "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs (service said: unauthenticated: Pre-authenticated URLs are disabled.)";
 
     /// <summary>
-    /// Both ways Graph answers a read, on the sharing link read and on a <c>contentUrl</c> read: a redirect to SharePoint, followed without <c>Authorization</c>, or the bytes directly.
+    /// Both ways Graph answers a read, on the sharing link read and on a <c>contentUrl</c> read: a redirect to SharePoint, followed without <c>Authorization</c>, or a Graph read answered without a redirect.
     /// </summary>
     [Theory]
     [InlineData(true, true)]
@@ -1282,7 +1282,7 @@ public class FileDownloaderGraphTests
         Assert.Empty(sharePointScopes);
     }
 
-    /// <summary>An agentic user's Graph read sends one <c>Prefer</c> value asking Graph to redeem a sharing link and return the bytes itself.</summary>
+    /// <summary>An agentic user's Graph read sends one <c>Prefer</c> value asking Graph to redeem a sharing link and keep the download on a Graph address.</summary>
     [Theory]
     [InlineData("personal")]
     [InlineData("groupChat")]
