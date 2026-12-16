@@ -167,7 +167,7 @@ public static class TeamsBotApplicationHostingExtensions
                 // One registration per configuration section shares this client, so the product is added once.
                 if (!client.DefaultRequestHeaders.UserAgent.Any(static value => value.Product?.Name == "teams.net"))
                 {
-                    client.DefaultRequestHeaders.UserAgent.ParseAdd(Core.Http.BotHttpClient.UserAgent);
+                    client.DefaultRequestHeaders.UserAgent.ParseAdd(Files.FileDownloader.UserAgent);
                 }
             })
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })

@@ -118,12 +118,15 @@ public sealed class OpenedFileStream : Stream
 /// <param name="logger">Logger used to record which route produced the bytes. Which route ran is otherwise invisible from outside, and the two routes fail in different ways, so a developer diagnosing a download has no way to tell them apart without it.</param>
 public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader>? logger = null)
 {
+    /// <summary>The <c>User-Agent</c> file reads send, the same value as the SDK's other HTTP calls.</summary>
+    internal const string UserAgent = "teams.net/" + ThisAssembly.NuGetPackageVersion;
+
     // Shared by apps built outside DI, where there is no factory to ask. Static so it is created once and never
     // disposed, which is the supported lifetime for a long-lived HttpClient.
     // Built the same way as the DI typed client, so a same-host redirect keeps its Authorization here too.
     private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } })
     {
-        DefaultRequestHeaders = { { "User-Agent", Core.Http.BotHttpClient.UserAgent } },
+        DefaultRequestHeaders = { { "User-Agent", UserAgent } },
     };
 
     /// <summary>How much of an error body to keep.</summary>

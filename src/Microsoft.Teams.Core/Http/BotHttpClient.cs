@@ -18,7 +18,7 @@ namespace Microsoft.Teams.Core.Http;
 /// <param name="logger">The logger instance used for logging. Optional.</param>
 public class BotHttpClient(HttpClient httpClient, ILogger? logger = null)
 {
-    internal const string UserAgent = "teams.net/" + ThisAssembly.NuGetPackageVersion;
+    private const string UserAgent = "teams.net/" + ThisAssembly.NuGetPackageVersion;
 
     private static readonly JsonSerializerOptions DefaultJsonOptions = new()
     {
