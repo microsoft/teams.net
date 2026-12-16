@@ -910,17 +910,49 @@ public class FileDownloaderGraphTests
         Assert.Equal("itemNotFound: The Web application at redacted could not be found.", Assert.IsType<FileAccessException>(error.InnerException).Details);
     }
 
-    /// <summary>A <c>contentUrl</c> read's text is kept as Graph sent it.</summary>
+    /// <summary>A bot's Graph read through the obsolete overload keeps the file's address out of Graph's text too.</summary>
     [Fact]
-    public async Task KeepsAContentUrlReadsTextAsGraphSentIt()
+    public async Task KeepsTheContentUrlOutOfGraphsText_OnABotsGraphRead()
     {
         string message = "The Web application at " + ContentUrl.OriginalString + " could not be found.";
-        HostScriptedHandler inner = new(_ => new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"error\":{\"code\":\"itemNotFound\",\"message\":\"" + message + "\"}}", Encoding.UTF8, "application/json") });
+        HostScriptedHandler inner = new(_ => new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message } }), Encoding.UTF8, "application/json") });
 
         FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
-            () => OpenAsync(new FileDownloader(new HttpClient(inner)), null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+            () => OpenPublicAsync(new FileDownloader(new HttpClient(inner)), null, ContentUrl, Credential(FileActor.App, "app-token")));
 
-        Assert.Equal("itemNotFound: " + message, error.Details);
+        Assert.Equal("itemNotFound: The Web application at redacted could not be found.", error.Details);
+    }
+
+    /// <summary>A relative <c>contentUrl</c> that Graph refuses with text still throws the typed error, with its encoded links redacted.</summary>
+    [Fact]
+    public async Task ThrowsTheTypedError_ForARelativeContentUrlThatGraphRefuses()
+    {
+        HostScriptedHandler inner = new(_ => new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message = "The share u!cmVwb3J0LnBkZg could not be found." } }), Encoding.UTF8, "application/json") });
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), null, new Uri("report.pdf", UriKind.Relative), Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: The share redacted could not be found.", error.Details);
+    }
+
+    /// <summary>A <c>contentUrl</c> read, with no link or after a failed link read, keeps the <c>contentUrl</c> out of Graph's text too.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeepsTheContentUrlOutOfGraphsText_OnAContentUrlRead(bool afterALinkRead)
+    {
+        // On another host than the sharing link, so only the contentUrl's own host can redact it.
+        Uri contentUrl = new("https://fabrikam.sharepoint.com/personal/a/Documents/report.pdf");
+        string message = "The Web application at " + contentUrl.OriginalString + " could not be found.";
+        HostScriptedHandler inner = new(r => afterALinkRead && r.RequestUri == LinkRead
+            ? GraphError(HttpStatusCode.NotFound, "itemNotFound")
+            : new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message } }), Encoding.UTF8, "application/json") });
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), afterALinkRead ? SharingLink : null, contentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: The Web application at redacted could not be found.", error.Details);
+        Assert.DoesNotContain("report.pdf", error.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A <c>downloadUrl</c> with a <c>tempauth</c> query parameter, in any letter case, is a bot's file card: the <c>contentUrl</c> is read with no link request and no warning. <c>tempauth</c> in the path, the fragment or a value doesn't count.</summary>
