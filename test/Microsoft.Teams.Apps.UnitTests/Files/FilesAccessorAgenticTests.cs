@@ -300,6 +300,17 @@ public class FilesAccessorAgenticTests
     }
 
     [Fact]
+    public async Task SurfacesAnAttachmentOnARoleOnlyAgenticUserTurnAsOnAnAgenticUserIdTurn()
+    {
+        TeamsAttachment attachment = RawContentAttachment(
+            new { downloadUrl = 42, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        GraphCredential roleOnly = FilesCredential.Select(null, null, _ => Task.FromResult<string?>("app-token"), (_, _) => Task.FromResult<string?>("agent-token"), "agenticUser");
+
+        Assert.Single(await new FilesAccessor(ActivityWith([attachment], "groupChat"), Log, Downloader, AgenticCredential).ListAsync());
+        Assert.Single(await new FilesAccessor(ActivityWith([attachment], "groupChat"), Log, Downloader, roleOnly).ListAsync());
+    }
+
+    [Fact]
     public async Task DoesNotOpenTheGraphRouteWhenTheDownloadUrlIsNull()
     {
         TeamsAttachment attachment = RawContentAttachment(

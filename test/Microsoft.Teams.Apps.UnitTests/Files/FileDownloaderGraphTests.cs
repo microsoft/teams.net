@@ -381,6 +381,20 @@ public class FileDownloaderGraphTests
     }
 
     [Fact]
+    public async Task FailsWithTheCredentialError_AndNeverRequestsTheDownloadUrl_OnARoleOnlyAgenticUserTurn()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        GraphCredential roleOnly = FilesCredential.Select(null, null, _ => Task.FromResult<string?>("app-token"), (_, _) => Task.FromResult<string?>("agent-token"), "agenticUser");
+
+        FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(
+            () => OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, roleOnly));
+
+        Assert.Equal(FileActor.AgenticUser, error.Actor);
+        Assert.Equal("agentic user recipient has no agentic app ID or agentic user ID", error.Cause);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Fact]
     public async Task ReadsTheDownloadUrlDirectly_OnAnAgenticAppInstanceTurn_WithNoPreferHeader()
     {
         RecordingHandler handler = new((HttpStatusCode.OK, null));

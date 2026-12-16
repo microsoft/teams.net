@@ -138,6 +138,20 @@ public class ContextFilesCredentialTests
     }
 
     [Fact]
+    public async Task GivesFilesAnAgenticUserCredential_WhenTheRecipientRoleIsAgenticUser()
+    {
+        MessageActivity activity = ActivityWith(agenticRecipient: false);
+        activity.Recipient!.Properties["role"] = JsonSerializer.SerializeToElement("agenticUser");
+        Context<MessageActivity> context = new(BuildApp(), activity);
+
+        GraphCredential? credential = Assert.Single(await context.Files.ListAsync()).Credential;
+
+        Assert.NotNull(credential);
+        Assert.Equal(FileActor.AgenticUser, credential.Actor);
+        Assert.False(credential.AgenticAppInstance);
+    }
+
+    [Fact]
     public async Task GivesFilesAnAppCredential_WhenTheInboundActivityHasNoAgenticUser()
     {
         GraphCredential? credential = await CredentialOnFirstFileAsync(agenticRecipient: false);

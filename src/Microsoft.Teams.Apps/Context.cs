@@ -69,7 +69,8 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
             TeamsBotApplication.GraphBaseUrl,
             // The activity's tenant, not the app's: a multi-tenant app has to read in the tenant the file lives in.
             ct => TeamsBotApplication.GetAppGraphTokenAsync(Activity.TenantId, ct),
-            TeamsBotApplication.GetAgenticGraphTokenAsync),
+            TeamsBotApplication.GetAgenticGraphTokenAsync,
+            FilesCredential.ReadRole(Activity.Recipient)),
         // Inline images are read with the turn's Bot API token, not Graph.
         FilesCredential.SelectInlineImage(
             Activity.Recipient?.GetAgenticIdentity(),
