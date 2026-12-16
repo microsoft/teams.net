@@ -29,12 +29,12 @@ internal static class FilesCredential
     {
         // Only the actor and how its token is fetched vary. Building the rest here means a new actor is one arm
         // rather than a third copy of the whole credential, and cannot silently omit the host root.
-        GraphCredential As(FileActor actor, Func<CancellationToken, Task<string?>> token)
-            => new(actor, token, graphBaseUrlRoot);
+        GraphCredential As(FileActor actor, Func<CancellationToken, Task<string?>> token, bool agenticAppInstance = false)
+            => new(actor, token, graphBaseUrlRoot) { AgenticAppInstance = agenticAppInstance };
 
         if (agenticIdentity is not null)
         {
-            return As(FileActor.AgenticUser, ct => getAgenticGraphToken(agenticIdentity, ct));
+            return As(FileActor.AgenticUser, ct => getAgenticGraphToken(agenticIdentity, ct), string.IsNullOrEmpty(agenticIdentity.AgenticUserId));
         }
 
         // No tenant parameter is threaded through this function: the caller closes over whichever tenant it wants,

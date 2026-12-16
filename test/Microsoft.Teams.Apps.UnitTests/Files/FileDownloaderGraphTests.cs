@@ -27,9 +27,12 @@ public class FileDownloaderGraphTests
 
         public List<(Uri? Url, string? Authorization)> Calls { get; } = [];
 
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls.Add((request.RequestUri, request.Headers.Authorization?.ToString()));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
 
             (HttpStatusCode status, string? body) = _responses[Math.Min(_index++, _responses.Count - 1)];
             HttpResponseMessage response = new(status);
@@ -315,16 +318,114 @@ public class FileDownloaderGraphTests
     }
 
     [Fact]
-    public async Task KeepsTheScopeError_ForAFileCarryingADownloadUrl_EvenForAnAgenticUser()
+    public async Task KeepsTheScopeError_ForAFileCarryingADownloadUrl_ForAnAppCredential()
     {
         // Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated outside `personal`.
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
         FileScopeNotSupportedException error = await Assert.ThrowsAsync<FileScopeNotSupportedException>(
-            () => OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, Agentic(handler), scope: ConversationType.GroupChat));
+            () => OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, App(handler), scope: ConversationType.GroupChat));
 
         Assert.Equal(ConversationType.GroupChat, error.Scope);
         Assert.Empty(handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task ReadsItThroughGraph_OnAnAgenticUserTurn_InEveryScopeThatTurnSupports_AndNeverRequestsTheDownloadUrl(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
+        Assert.Contains("agent-token", authorization, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("personal", true)]
+    [InlineData("personal", false)]
+    [InlineData("groupChat", true)]
+    [InlineData("groupChat", false)]
+    [InlineData("channel", true)]
+    [InlineData("channel", false)]
+    public async Task FailsOnAnAgenticUserTurn_WhenTheFileHasNoContentUrl_BeforeAnyRequest(string scope, bool withDownloadUrl)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => OpenAsync(DownloaderFor(handler), withDownloadUrl ? DownloadUrl : null, null, Agentic(handler), scope: new ConversationType(scope)));
+
+        Assert.Equal("cannot download file: no content URL is available", error.Message);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task AsksGraphToReturnTheBytesDirectly_InAPreferHeader_OnAnAgenticUserTurn(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
+
+        Assert.Equal(["useGraphUrl"], Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task ReadsTheDownloadUrlDirectly_OnAnAgenticAppInstanceTurn_WithNoPreferHeader()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        GraphCredential instance = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("agent-token")) { AgenticAppInstance = true };
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, instance);
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Equal(DownloadUrl, url);
+        Assert.Null(authorization);
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Theory]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task OpensAContentUrlOnlyFileOnAnAgenticAppInstanceTurn_InGroupChatAndChannel_WithNoPreferHeader(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+        GraphCredential instance = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("agent-token")) { AgenticAppInstance = true };
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, instance, scope: new ConversationType(scope));
+
+        Assert.Contains("/shares/", Assert.Single(handler.Calls).Url!.OriginalString, StringComparison.Ordinal);
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task ReadsTheDownloadUrlDirectly_OnAnAppTurn_WithNoPreferHeader()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, App(handler));
+
+        (Uri? url, string? authorization) = Assert.Single(handler.Calls);
+        Assert.Equal(DownloadUrl, url);
+        Assert.Null(authorization);
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnAnAppTurnsGraphRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, App(handler));
+
+        Assert.Contains("/shares/", Assert.Single(handler.Calls).Url!.OriginalString, StringComparison.Ordinal);
+        Assert.Empty(Assert.Single(handler.Prefers));
     }
 
     [Fact]

@@ -47,6 +47,35 @@ public class FilesCredentialTests
         Assert.Equal("agentic-token", await credential.GetTokenAsync());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void MarksAnAgenticAppInstance_WhenTheAgenticIdentityHasNoAgenticUserId(string? agenticUserId)
+    {
+        AgenticIdentity instance = new() { AgenticAppId = "agentic-app-1", AgenticUserId = agenticUserId, TenantId = "tenant-1" };
+
+        GraphCredential credential = FilesCredential.Select(
+            instance,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"));
+
+        Assert.Equal(FileActor.AgenticUser, credential.Actor);
+        Assert.True(credential.AgenticAppInstance);
+    }
+
+    [Fact]
+    public void DoesNotMarkAnAgenticAppInstance_WhenTheAgenticIdentityHasAnAgenticUserId()
+    {
+        GraphCredential credential = FilesCredential.Select(
+            Agentic,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"));
+
+        Assert.False(credential.AgenticAppInstance);
+    }
+
     [Fact]
     public async Task NeverFallsBackToTheAppToken_ForAnAgenticIdentity()
     {

@@ -28,6 +28,9 @@ public sealed class GraphCredential
     /// <summary>Graph host root, e.g. <c>https://graph.microsoft.com</c>. The API version is appended at the point of use.</summary>
     public Uri? BaseUrlRoot { get; }
 
+    /// <summary>Whether the turn is an agentic app instance's: an agentic recipient with no agentic user ID.</summary>
+    internal bool AgenticAppInstance { get; init; }
+
     /// <summary>Resolve the bearer token, or <c>null</c> when no credential is available.</summary>
     /// <param name="cancellationToken">A token to cancel the acquisition.</param>
     public Task<string?> GetTokenAsync(CancellationToken cancellationToken = default) => _token(cancellationToken);
