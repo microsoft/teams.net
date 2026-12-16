@@ -236,6 +236,34 @@ public partial class FileDownloaderSharePointTests
         }
     }
 
+    /// <summary>A code at the 64-character limit is recorded on the span, and one past it isn't.</summary>
+    [Theory]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    public async Task RecordsAnErrorCode_OnlyWithinTheLengthLimit(int length, bool kept)
+    {
+        using SpanCapture capture = new();
+        string code = new('a', length);
+
+        await Assert.ThrowsAsync<FileAccessException>(() => OpenAgenticAsync(new JsonErrorHandler(HttpStatusCode.Forbidden, "{\"error\":{\"code\":\"" + code + "\"}}")));
+
+        Dictionary<string, object?> tags = TagsOf(Assert.Single(capture.FilesDownload()));
+        Assert.Equal(kept ? code : null, tags.TryGetValue(AppsTelemetry.Tags.FilesDownloadErrorCode, out object? recorded) ? recorded : null);
+    }
+
+    /// <summary>An <c>error.code</c> that isn't shaped like a code isn't recorded on the span.</summary>
+    [Fact]
+    public async Task RecordsNoErrorCode_ThatIsNotShapedLikeOne()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+
+        await Assert.ThrowsAsync<FileAccessException>(() => OpenAgenticAsync(new JsonErrorHandler(HttpStatusCode.Forbidden, """{"error":{"code":"u!c2VjcmV0\nx"}}""")));
+
+        Assert.False(TagsOf(Assert.Single(capture.FilesDownload())).ContainsKey(AppsTelemetry.Tags.FilesDownloadErrorCode));
+        Assert.DoesNotContain(RecordedValues(capture, requests), value => value.Contains("c2VjcmV0", StringComparison.Ordinal));
+    }
+
     /// <summary>An agentic user read that gets no response records why: the caller gave up, or the request failed on the way.</summary>
     [Theory]
     [InlineData(true, AppsTelemetry.FilesDownloadErrorReasons.Cancelled)]

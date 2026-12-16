@@ -144,6 +144,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>How long a redaction pattern may run on Graph's text.</summary>
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
 
+    /// <summary>The shape a service error code takes.</summary>
+    private static readonly Regex ServiceErrorCodeShape = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant, RegexTimeout);
+
     /// <summary>An encoded sharing link, as Graph's <c>/shares</c> path takes it.</summary>
     private static readonly Regex EncodedSharingLink = new("u![A-Za-z0-9_-]+", RegexOptions.CultureInvariant, RegexTimeout);
 
@@ -266,7 +269,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             if (downloadUrl is null && contentUrl is not null)
             {
-                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, route: null, span: null, cancellationToken);
+                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, route: null, span: null, cancellationToken);
             }
 
             return OpenPersonalFileStreamAsync(downloadUrl, contentType, priorFetchSucceeded, NoSharePointCredential, tenantId: null, teamsTurn: true, cancellationToken);
@@ -275,7 +278,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && credential?.Actor == FileActor.AgenticUser && IsGraphRouteOpen(scope))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, isSharingLink: false, route: null, span: null, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, route: null, span: null, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
@@ -360,7 +363,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         try
         {
             return sharingLink is null
-                ? await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: false, route, span, cancellationToken).ConfigureAwait(false)
+                ? await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, route, span, cancellationToken).ConfigureAwait(false)
                 : await ReadLinkFallingBackToContentUrlAsync(sharingLink, contentUrl, contentType, credential, span, cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -385,7 +388,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     {
         try
         {
-            return await OpenGraphFileStreamAsync(sharingLink, contentType, credential, AgenticUserGraphPrefer, isSharingLink: true, AppsTelemetry.FilesDownloadRoutes.Link, span, cancellationToken).ConfigureAwait(false);
+            return await OpenGraphFileStreamAsync(sharingLink, contentType, credential, AgenticUserGraphPrefer, AppsTelemetry.FilesDownloadRoutes.Link, span, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception linkError) when (IsFallbackStatus(linkError, out int linkStatus, out string? linkCode))
         {
@@ -403,7 +406,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             try
             {
-                return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: false, AppsTelemetry.FilesDownloadRoutes.Fallback, span, cancellationToken).ConfigureAwait(false);
+                return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, AppsTelemetry.FilesDownloadRoutes.Fallback, span, cancellationToken).ConfigureAwait(false);
             }
             catch (FileAccessException contentUrlError)
             {
@@ -673,8 +676,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="credential">Credential used for the Graph fetch.</param>
     /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
-    /// <param name="isSharingLink">Whether <paramref name="sharingUrl"/> is the file's sharing link, whose encoded form is replaced by <c>u!redacted</c> in the returned stream's source URL.</param>
-    /// <param name="route">The <see cref="AppsTelemetry.Tags.FilesDownloadRoute"/> value recorded for the request, or <c>null</c> to record nothing.</param>
+    /// <param name="route">The <see cref="AppsTelemetry.Tags.FilesDownloadRoute"/> value recorded for the request, or <c>null</c> to record nothing. On the link route, <paramref name="sharingUrl"/> is the file's sharing link, whose encoded form is replaced by <c>u!redacted</c> in the returned stream's source URL.</param>
     /// <param name="span">The download's span, which gets the request's tags.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
@@ -682,7 +684,6 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         string? contentType,
         GraphCredential? credential,
         string? prefer,
-        bool isSharingLink,
         string? route,
         Activity? span,
         CancellationToken cancellationToken)
@@ -770,7 +771,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 string? details = ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri);
-                string? errorCode = ExtractServiceErrorCode(body);
+                string? errorCode = GraphErrorCodeOf(body);
                 errorReason = AppsTelemetry.FilesDownloadErrorReasons.Refused;
                 recordedErrorCode = errorCode;
 
@@ -791,7 +792,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 string? retryAfter = RetryAfterOf(response);
                 FileDownloadReason reason = DownloadReasonOf(status, retryAfter);
                 errorReason = ErrorReasonTag(reason);
-                recordedErrorCode = ExtractServiceErrorCode(body);
+                recordedErrorCode = GraphErrorCodeOf(body);
                 throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri));
             }
 
@@ -801,7 +802,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
 
-            Uri sourceUrl = isSharingLink
+            Uri sourceUrl = route == AppsTelemetry.FilesDownloadRoutes.Link
                 ? new Uri(url.OriginalString.Replace(GraphShare.EncodeSharingUrl(sharingUrl.OriginalString), "u!redacted", StringComparison.Ordinal))
                 : url;
 
@@ -1393,6 +1394,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
 
         return Truncate(raw);
+    }
+
+    /// <summary>The <c>error.code</c> of a Graph read's error body, kept only when it's shaped like a code, so the exception, its message, the span and the fallback warning never carry service text through it.</summary>
+    private static string? GraphErrorCodeOf(string? body)
+    {
+        string? code = ExtractServiceErrorCode(body);
+        return code is not null && ServiceErrorCodeShape.IsMatch(code) ? code : null;
     }
 
     /// <summary>The <c>error.code</c> from a JSON error envelope, or <c>null</c> when the body is not one.</summary>

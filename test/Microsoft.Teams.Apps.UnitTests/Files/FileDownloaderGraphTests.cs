@@ -923,6 +923,45 @@ public class FileDownloaderGraphTests
         Assert.Equal("itemNotFound: The Web application at redacted could not be found.", error.Details);
     }
 
+    /// <summary>An <c>error.code</c> that isn't shaped like a code is dropped: the errors, their messages and the fallback warning carry no code.</summary>
+    [Fact]
+    public async Task DropsAnErrorCodeThatIsNotShapedLikeOne()
+    {
+        const string code = "u!c2VjcmV0\\nx";
+        HttpResponseMessage Refused() => new(HttpStatusCode.Forbidden) { Content = new StringContent("{\"error\":{\"code\":\"" + code + "\"}}", Encoding.UTF8, "application/json") };
+        WarningLogger logger = new();
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(Routed(Refused, Refused)), logger), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        FileAccessException linkError = Assert.IsType<FileAccessException>(error.InnerException);
+        Assert.Null(error.ErrorCode);
+        Assert.Null(linkError.ErrorCode);
+        Assert.All(new[] { error.Message, linkError.Message, Assert.Single(logger.Warnings) }, text => Assert.DoesNotContain("c2VjcmV0", text, StringComparison.Ordinal));
+        Assert.Contains("(status 403)", Assert.Single(logger.Warnings), StringComparison.Ordinal);
+    }
+
+    /// <summary>A code is kept only when it's shaped like one: letters, digits, <c>.</c>, <c>_</c> or <c>-</c>, at most 64 characters.</summary>
+    [Theory]
+    [InlineData("item.Not_Found-1", true)]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)]
+    public async Task KeepsAnErrorCode_OnlyWhenItIsShapedLikeOne(string code, bool kept)
+    {
+        HttpResponseMessage NotFound() => new(HttpStatusCode.NotFound) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code, message = "Not found" } }), Encoding.UTF8, "application/json") };
+        WarningLogger logger = new();
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(Routed(NotFound, NotFound)), logger), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        FileDownloadException linkError = Assert.IsType<FileDownloadException>(error.InnerException);
+        Assert.Equal(kept ? code : null, linkError.ErrorCode);
+        foreach (string text in new[] { System.Text.RegularExpressions.Regex.Replace(linkError.Message, @"\(service said: .*?\)", string.Empty), Assert.Single(logger.Warnings) })
+        {
+            Assert.Equal(kept, text.Contains($"code {code}", StringComparison.Ordinal));
+        }
+    }
+
     /// <summary>When Graph redirects the read to another host that refuses it, an address on that host in its text is redacted too.</summary>
     [Fact]
     public async Task KeepsTheRedirectHostsAddressOutOfTheText()
