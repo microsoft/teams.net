@@ -157,31 +157,83 @@ public partial class FileDownloaderSharePointTests
         Assert.DoesNotContain(RecordedValues(capture, requests), value => value.Contains("could not be found", StringComparison.Ordinal));
     }
 
-    /// <summary>A failed sharing link read records the link route and the service's code, and never the link, its encoded form, the token or the service's text.</summary>
+    /// <summary>A sharing link read and its fallback that both fail record the fallback read's outcome and the link's status on the span, count each request under its own route, and never record the link, its encoded form, the token, the service's text or the error's message.</summary>
     [Fact]
-    public async Task RecordsAFailedSharingLinkRead_WithoutTheLinkOrTheToken()
+    public async Task RecordsAFailedFallback_WithoutTheLinkTheTokenOrTheMessage()
     {
         using SpanCapture capture = new();
         using DownloadRequests requests = new();
-        JsonErrorHandler handler = new(HttpStatusCode.NotFound, """{"error":{"code":"itemNotFound","message":"The resource could not be found."}}""");
+        LinkThenContentUrlHandler handler = new(
+            (HttpStatusCode.NotFound, """{"error":{"code":"itemNotFound","message":"The resource could not be found."}}"""),
+            (HttpStatusCode.Forbidden, """{"error":{"code":"accessDenied","message":"Access is denied to this resource."}}"""));
 
-        await Assert.ThrowsAnyAsync<Exception>(() => OpenAgenticAsync(handler, DownloadUrl));
+        Exception error = await Assert.ThrowsAnyAsync<Exception>(() => OpenAgenticAsync(handler, DownloadUrl));
 
-        Dictionary<string, object?> counted = new()
-        {
-            [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Link,
-            [AppsTelemetry.Tags.HttpResponseStatusCode] = 404,
-            [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.NotFound,
-        };
-        Assert.Equal(new Dictionary<string, object?>(counted) { [AppsTelemetry.Tags.FilesDownloadErrorCode] = "itemNotFound" }, TagsOf(Assert.Single(capture.FilesDownload())));
-        Assert.Equal(counted, requests.SingleRequest());
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                [AppsTelemetry.Tags.FilesDownloadLinkStatus] = 404,
+                [AppsTelemetry.Tags.HttpResponseStatusCode] = 403,
+                [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.Refused,
+                [AppsTelemetry.Tags.FilesDownloadErrorCode] = "accessDenied",
+            },
+            TagsOf(Assert.Single(capture.FilesDownload())));
+        Assert.Equal(
+            [
+                new Dictionary<string, object?>
+                {
+                    [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Link,
+                    [AppsTelemetry.Tags.HttpResponseStatusCode] = 404,
+                    [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.NotFound,
+                },
+                new Dictionary<string, object?>
+                {
+                    [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                    [AppsTelemetry.Tags.HttpResponseStatusCode] = 403,
+                    [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.Refused,
+                },
+            ],
+            requests.Measurements.Select(m => m.Tags));
         Assert.All(RecordedValues(capture, requests), value =>
         {
             Assert.DoesNotContain(DownloadUrl.Host, value, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("u!", value, StringComparison.Ordinal);
             Assert.DoesNotContain("not-a-real-graph-token", value, StringComparison.Ordinal);
             Assert.DoesNotContain("could not be found", value, StringComparison.Ordinal);
+            Assert.DoesNotContain("is denied", value, StringComparison.Ordinal);
+            Assert.DoesNotContain(error.Message, value, StringComparison.Ordinal);
         });
+    }
+
+    /// <summary>A sharing link read refused with a 401 doesn't fall back, and records the link route and the service's code on the span only.</summary>
+    [Fact]
+    public async Task RecordsARefusedSharingLinkRead_ThatDoesNotFallBack()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        JsonErrorHandler handler = new(HttpStatusCode.Unauthorized, """{"error":{"code":"unauthenticated","message":"Not signed in."}}""");
+
+        await Assert.ThrowsAsync<FileAccessException>(() => OpenAgenticAsync(handler, DownloadUrl));
+
+        Dictionary<string, object?> counted = new()
+        {
+            [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Link,
+            [AppsTelemetry.Tags.HttpResponseStatusCode] = 401,
+            [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.Refused,
+        };
+        Assert.Equal(new Dictionary<string, object?>(counted) { [AppsTelemetry.Tags.FilesDownloadErrorCode] = "unauthenticated" }, TagsOf(Assert.Single(capture.FilesDownload())));
+        Assert.Equal(counted, requests.SingleRequest());
+    }
+
+    /// <summary>Answers the sharing link read and the <c>contentUrl</c> read each with its own status and JSON error body.</summary>
+    private sealed class LinkThenContentUrlHandler((HttpStatusCode Status, string Body) link, (HttpStatusCode Status, string Body) contentUrl) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            (HttpStatusCode status, string body) = request.RequestUri == GraphShare.BuildDriveItemContentUrl(DownloadUrl) ? link : contentUrl;
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json"), RequestMessage = request });
+        }
     }
 
     /// <summary>An agentic user read that gets no response records why: the caller gave up, or the request failed on the way.</summary>
@@ -298,6 +350,121 @@ public partial class FileDownloaderSharePointTests
 
         Assert.Empty(handler.Calls);
         Assert.Empty(requests.Measurements);
+    }
+
+    /// <summary>Answers the sharing link read with a 403, and the <c>contentUrl</c> read with bytes, or fails it before a response.</summary>
+    private sealed class LinkRefusedHandler(bool contentUrlAnswers) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri == GraphShare.BuildDriveItemContentUrl(DownloadUrl))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("""{"error":{"code":"accessDenied","message":"Access denied."}}""", Encoding.UTF8, "application/json"),
+                    RequestMessage = request,
+                });
+            }
+
+            return contentUrlAnswers
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes"), RequestMessage = request })
+                : Task.FromException<HttpResponseMessage>(new HttpRequestException("not-a-real-connection-failure"));
+        }
+    }
+
+    /// <summary>
+    /// After a failed link read, the span describes only the fallback read, plus the link read's status, and each request is counted under its own route.
+    /// </summary>
+    [Fact]
+    public async Task RecordsAFallback_WithOnlyTheFallbackReadOnTheSpan()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+
+        await using OpenedFileStream opened = await OpenAgenticAsync(new LinkRefusedHandler(contentUrlAnswers: true), DownloadUrl);
+
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                [AppsTelemetry.Tags.HttpResponseStatusCode] = 200,
+                [AppsTelemetry.Tags.FilesDownloadLinkStatus] = 403,
+            },
+            TagsOf(Assert.Single(capture.FilesDownload())));
+        Assert.Equal(
+            [
+                new Dictionary<string, object?>
+                {
+                    [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Link,
+                    [AppsTelemetry.Tags.HttpResponseStatusCode] = 403,
+                    [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.Refused,
+                },
+                new Dictionary<string, object?>
+                {
+                    [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                    [AppsTelemetry.Tags.HttpResponseStatusCode] = 200,
+                },
+            ],
+            requests.Measurements.Select(m => m.Tags));
+    }
+
+    /// <summary>When the fallback's token can't be acquired, that failure propagates as it is, and the span says the read was the fallback and gives the link's status.</summary>
+    [Fact]
+    public async Task PropagatesTheFallbacksCredentialFailure_Unchanged()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+        int tokens = 0;
+        GraphCredential secondFails = new(FileActor.AgenticUser, _ => ++tokens == 2 ? throw new InvalidOperationException("not-a-real-token-failure") : Task.FromResult<string?>("not-a-real-graph-token"));
+
+        FileCredentialException error = await Assert.ThrowsAsync<FileCredentialException>(() => new FileDownloader(new HttpClient(new LinkRefusedHandler(contentUrlAnswers: true))).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            DownloadUrl,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            secondFails,
+            AttachmentStyle.File,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None));
+
+        Assert.DoesNotContain("sharing link was also tried", error.Message, StringComparison.Ordinal);
+        Assert.Null(error.InnerException);
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                [AppsTelemetry.Tags.FilesDownloadLinkStatus] = 403,
+            },
+            TagsOf(download));
+        Assert.Equal(ActivityStatusCode.Error, download.Status);
+        Assert.Single(requests.Measurements);
+    }
+
+    /// <summary>A fallback read that gets no response leaves the span with the fallback route, the link read's status and the reason, and no response status.</summary>
+    [Fact]
+    public async Task RecordsAFallbackThatGotNoResponse_WithoutTheLinkReadsStatus()
+    {
+        using SpanCapture capture = new();
+        using DownloadRequests requests = new();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => OpenAgenticAsync(new LinkRefusedHandler(contentUrlAnswers: false), DownloadUrl));
+
+        Activity download = Assert.Single(capture.FilesDownload());
+        Assert.Equal(
+            new Dictionary<string, object?>
+            {
+                [AppsTelemetry.Tags.FilesDownloadRoute] = AppsTelemetry.FilesDownloadRoutes.Fallback,
+                [AppsTelemetry.Tags.FilesDownloadLinkStatus] = 403,
+                [AppsTelemetry.Tags.FilesDownloadErrorReason] = AppsTelemetry.FilesDownloadErrorReasons.Network,
+            },
+            TagsOf(download));
+        Assert.Equal(ActivityStatusCode.Error, download.Status);
+        Assert.Equal(2, requests.Measurements.Count);
     }
 
     /// <summary>A Graph read through the obsolete public overload records nothing, as before.</summary>

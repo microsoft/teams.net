@@ -659,6 +659,318 @@ public class FileDownloaderGraphTests
         Assert.Equal(401, error.Status);
     }
 
+    // ==================== falling back to contentUrl after a failed link read ====================
+
+    private static readonly Uri LinkRead = GraphShare.BuildDriveItemContentUrl(SharingLink);
+
+    private static readonly Uri ContentUrlRead = GraphShare.BuildDriveItemContentUrl(ContentUrl);
+
+    /// <summary>Records each warning, so a test can check the fallback logs one and what it says.</summary>
+    private sealed class WarningLogger : Microsoft.Extensions.Logging.ILogger<FileDownloader>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == Microsoft.Extensions.Logging.LogLevel.Warning)
+            {
+                Warnings.Add(formatter(state, exception));
+            }
+        }
+    }
+
+    private static HttpResponseMessage GraphError(HttpStatusCode status, string code)
+        => new(status) { Content = new StringContent("{\"error\":{\"code\":\"" + code + "\",\"message\":\"Graph said no.\"}}", Encoding.UTF8, "application/json") };
+
+    /// <summary>Answers the link read with <paramref name="link"/> and the <c>contentUrl</c> read with <paramref name="contentUrl"/>.</summary>
+    private static HostScriptedHandler Routed(Func<HttpResponseMessage> link, Func<HttpResponseMessage> contentUrl)
+        => new(r => r.RequestUri == LinkRead ? link() : contentUrl());
+
+    /// <summary>
+    /// A link read that gets a 400, 403 or 404 logs one warning, holding no address, and reads the <c>contentUrl</c> once.
+    /// The bytes come back with the <c>contentUrl</c> read's real address, as for a card without a link, such as a bot's file card that names no tenant.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "invalidRequest")]
+    [InlineData(HttpStatusCode.Forbidden, "accessDenied")]
+    [InlineData(HttpStatusCode.NotFound, "itemNotFound")]
+    public async Task FallsBackToTheContentUrl_WhenTheLinkReadFails(HttpStatusCode linkStatus, string code)
+    {
+        HostScriptedHandler inner = Routed(() => GraphError(linkStatus, code), Bytes);
+        WarningLogger logger = new();
+
+        await using OpenedFileStream opened = await OpenAsync(new FileDownloader(new HttpClient(inner), logger), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token"));
+
+        Assert.Equal([LinkRead, ContentUrlRead], inner.Sent.Select(s => s.Url));
+        Assert.Equal(ContentUrlRead, opened.SourceUrl);
+        string warning = Assert.Single(logger.Warnings);
+        Assert.Equal($"files: the file's sharing link couldn't be read (status {(int)linkStatus}, code {code}), so the SDK is reading its contentUrl on the developer's behalf", warning);
+        Assert.DoesNotContain(SharingLink.OriginalString, warning, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(SharingLink.OriginalString), warning, StringComparison.Ordinal);
+        Assert.DoesNotContain(ContentUrl.OriginalString, warning, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// When the <c>contentUrl</c> read fails with a status too, its error is thrown, with every property kept, a message that says the sharing link was also tried, and the link read's error as its <see cref="Exception.InnerException"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, HttpStatusCode.Forbidden, typeof(FileAccessException))]
+    [InlineData(HttpStatusCode.NotFound, HttpStatusCode.Forbidden, typeof(FileAccessException))]
+    [InlineData(HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests, typeof(FileDownloadException))]
+    [InlineData(HttpStatusCode.Forbidden, HttpStatusCode.NotFound, typeof(FileDownloadException))]
+    public async Task ThrowsTheContentUrlError_WithTheLinkErrorAsItsCause_WhenBothReadsFail(HttpStatusCode linkStatus, HttpStatusCode contentUrlStatus, Type expected)
+    {
+        HostScriptedHandler inner = Routed(() => GraphError(linkStatus, "linkCode"), () =>
+        {
+            HttpResponseMessage response = GraphError(contentUrlStatus, "contentCode");
+            if (contentUrlStatus == HttpStatusCode.TooManyRequests)
+            {
+                response.Headers.TryAddWithoutValidation("Retry-After", "30");
+            }
+
+            return response;
+        });
+
+        Exception error = await Assert.ThrowsAnyAsync<Exception>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.IsType(expected, error);
+        Assert.Equal(2, inner.Sent.Count);
+        Assert.EndsWith($" The file's sharing link was also tried and failed (status {(int)linkStatus}, code linkCode); see InnerException.", error.Message, StringComparison.Ordinal);
+        Assert.NotNull(error.InnerException);
+        switch (error)
+        {
+            case FileAccessException access:
+                Assert.Equal((int)contentUrlStatus, access.Status);
+                Assert.Equal(FileActor.AgenticUser, access.Actor);
+                Assert.Equal("contentCode", access.ErrorCode);
+                Assert.Equal("contentCode: Graph said no.", access.Details);
+                break;
+            case FileDownloadException download:
+                Assert.Equal((int)contentUrlStatus, download.Status);
+                Assert.Equal("contentCode", download.ErrorCode);
+                Assert.Equal("contentCode: Graph said no.", download.Details);
+                Assert.Equal(contentUrlStatus, download.StatusCode);
+                Assert.Equal(contentUrlStatus == HttpStatusCode.TooManyRequests ? FileDownloadReason.Throttled : FileDownloadReason.NotFound, download.Reason);
+                Assert.Equal(contentUrlStatus == HttpStatusCode.TooManyRequests ? "30" : null, download.RetryAfter);
+                break;
+        }
+
+        int innerStatus = error.InnerException switch
+        {
+            FileAccessException access => access.Status,
+            FileDownloadException download => download.Status,
+            _ => 0,
+        };
+        Assert.Equal((int)linkStatus, innerStatus);
+    }
+
+    /// <summary>A <c>contentUrl</c> read whose redirect to SharePoint is refused says so, plus that the sharing link was also tried.</summary>
+    [Fact]
+    public async Task SaysTheRedirectWasRefused_WhenTheFallbacksRedirectIsRefused()
+    {
+        HostScriptedHandler inner = new(r => r.RequestUri == LinkRead
+            ? GraphError(HttpStatusCode.Forbidden, "accessDenied")
+            : r.RequestUri!.Host == "graph.microsoft.com" ? RedirectTo("https://contoso.sharepoint.com/download") : Unauthorized());
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(FollowingRedirects(inner), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal(RedirectRefused + ". The file's sharing link was also tried and failed (status 403, code accessDenied); see InnerException.", error.Message);
+        Assert.Equal(403, Assert.IsType<FileAccessException>(error.InnerException).Status);
+    }
+
+    /// <summary>The suffix starts its own sentence after a <c>contentUrl</c> error with no service text, whether or not that error's message ends in a period.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task StartsTheSuffixAsANewSentence(HttpStatusCode contentUrlStatus)
+    {
+        HostScriptedHandler inner = Routed(() => GraphError(HttpStatusCode.Forbidden, "accessDenied"), () => new HttpResponseMessage(contentUrlStatus));
+
+        Exception error = await Assert.ThrowsAnyAsync<Exception>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        int at = error.Message.IndexOf(" The file's sharing link was also tried", StringComparison.Ordinal);
+        Assert.True(at > 0, error.Message);
+        Assert.Equal('.', error.Message[at - 1]);
+        Assert.DoesNotContain(".. The file's", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A link read error without a code says only its status in the suffix.</summary>
+    [Fact]
+    public async Task SaysOnlyTheStatus_WhenTheLinkErrorHasNoCode()
+    {
+        HostScriptedHandler inner = Routed(() => new HttpResponseMessage(HttpStatusCode.Forbidden), () => GraphError(HttpStatusCode.Forbidden, "contentCode"));
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.EndsWith(" The file's sharing link was also tried and failed (status 403); see InnerException.", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A <c>contentUrl</c> read that fails without a status propagates unchanged: no suffix and no inner exception.</summary>
+    [Fact]
+    public async Task PropagatesTheFallbacksTransportFailure_Unchanged()
+    {
+        HttpRequestException transport = new("not-a-real-connection-failure");
+        HostScriptedHandler inner = Routed(() => GraphError(HttpStatusCode.Forbidden, "accessDenied"), () => throw transport);
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Same(transport, error);
+    }
+
+    /// <summary>A link read that fails any other way throws its own error, with no warning and no <c>contentUrl</c> read.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.Gone)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task DoesNotFallBack_OnAnyOtherLinkReadFailure(HttpStatusCode linkStatus)
+    {
+        HostScriptedHandler inner = Routed(() => GraphError(linkStatus, "linkCode"), Bytes);
+        WarningLogger logger = new();
+
+        Exception error = await Assert.ThrowsAnyAsync<Exception>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner), logger), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal([LinkRead], inner.Sent.Select(s => s.Url));
+        Assert.Empty(logger.Warnings);
+        Assert.Null(error.InnerException);
+    }
+
+    /// <summary>A link read that gets no response throws, with no warning and no <c>contentUrl</c> read.</summary>
+    [Fact]
+    public async Task DoesNotFallBack_WhenTheLinkReadGetsNoResponse()
+    {
+        HostScriptedHandler inner = Routed(() => throw new HttpRequestException("not-a-real-connection-failure"), Bytes);
+        WarningLogger logger = new();
+
+        await Assert.ThrowsAsync<HttpRequestException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner), logger), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Single(inner.Sent);
+        Assert.Empty(logger.Warnings);
+    }
+
+    /// <summary>
+    /// A caller who cancels while the link read's error body is read, or during the <c>contentUrl</c> read, gets the cancellation itself, never wrapped.
+    /// A cancel during the link read sends no <c>contentUrl</c> read and logs no warning.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SurfacesTheCallersCancel_DuringTheLinkReadOrTheFallback(bool duringTheLinkRead)
+    {
+        using CancellationTokenSource cancel = new();
+        WarningLogger logger = new();
+        HostScriptedHandler inner = Routed(
+            () => duringTheLinkRead
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StreamContent(new CancelAtEndStream(cancel, GraphErrorBody)) }
+                : GraphError(HttpStatusCode.Forbidden, "accessDenied"),
+            () =>
+            {
+                cancel.Cancel();
+                throw new OperationCanceledException(cancel.Token);
+            });
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(inner), logger).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            SharingLink,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            Credential(FileActor.AgenticUser, "agent-token"),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+
+        Assert.Null(error.InnerException);
+        Assert.Equal(duringTheLinkRead ? 1 : 2, inner.Sent.Count);
+        Assert.Equal(duringTheLinkRead ? 0 : 1, logger.Warnings.Count);
+    }
+
+    /// <summary>A caller who cancels while the fallback read's token is acquired gets the cancellation, and no <c>contentUrl</c> read is sent.</summary>
+    [Fact]
+    public async Task SurfacesTheCallersCancel_WhileTheFallbacksTokenIsAcquired()
+    {
+        using CancellationTokenSource cancel = new();
+        WarningLogger logger = new();
+        HostScriptedHandler inner = Routed(() => GraphError(HttpStatusCode.Forbidden, "accessDenied"), Bytes);
+        int tokenCalls = 0;
+        GraphCredential credential = new(FileActor.AgenticUser, _ =>
+        {
+            if (++tokenCalls == 2)
+            {
+                cancel.Cancel();
+            }
+
+            return Task.FromResult<string?>("agent-token");
+        });
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(inner), logger).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            SharingLink,
+            ContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            cancel.Token));
+
+        Assert.Null(error.InnerException);
+        Assert.Equal(2, tokenCalls);
+        Assert.Single(inner.Sent);
+        Assert.Single(logger.Warnings);
+    }
+
+    /// <summary>The link read's response is released before the <c>contentUrl</c> read is sent.</summary>
+    [Fact]
+    public async Task ReleasesTheLinkResponse_BeforeTheContentUrlRead()
+    {
+        TrackedContent linkBody = new("""{"error":{"code":"accessDenied","message":"no"}}""");
+        bool releasedFirst = false;
+        HostScriptedHandler inner = Routed(
+            () => new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = linkBody },
+            () =>
+            {
+                releasedFirst = linkBody.Disposed;
+                return Bytes();
+            });
+
+        await using OpenedFileStream opened = await OpenAsync(new FileDownloader(new HttpClient(inner)), SharingLink, ContentUrl, Credential(FileActor.AgenticUser, "agent-token"));
+
+        Assert.True(releasedFirst);
+    }
+
+    /// <summary>Content that records whether it was disposed.</summary>
+    private sealed class TrackedContent(string body) : StringContent(body, Encoding.UTF8, "application/json")
+    {
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
     // ==================== the Graph route outside personal scope ====================
 
     [Theory]

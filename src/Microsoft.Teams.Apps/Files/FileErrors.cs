@@ -281,6 +281,17 @@ public class FileDownloadException : HttpRequestException
         Details = details;
     }
 
+    /// <summary>A copy of <paramref name="original"/> with <paramref name="suffix"/> added to its message and <paramref name="innerException"/> as its cause.</summary>
+    internal FileDownloadException(FileDownloadException original, string suffix, Exception innerException)
+        : base(original.Message + suffix, innerException, original.StatusCode)
+    {
+        Reason = original.Reason;
+        Status = original.Status;
+        ErrorCode = original.ErrorCode;
+        RetryAfter = original.RetryAfter;
+        Details = original.Details;
+    }
+
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
     public FileDownloadException() : base("cannot download file: the request failed")
     {
@@ -474,6 +485,16 @@ public class FileAccessException : FileException
         Status = status;
         Actor = actor;
         Details = details;
+    }
+
+    /// <summary>A copy of <paramref name="original"/> with <paramref name="suffix"/> added to its message and <paramref name="innerException"/> as its cause.</summary>
+    internal FileAccessException(FileAccessException original, string suffix, Exception innerException)
+        : base(original.Message + suffix, innerException)
+    {
+        Status = original.Status;
+        Actor = original.Actor;
+        Details = original.Details;
+        ErrorCode = original.ErrorCode;
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class. <see cref="Status"/> is left <c>0</c>.</summary>

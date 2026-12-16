@@ -282,7 +282,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
     /// <param name="downloadUrl">Short-lived download URL (personal scope). On an agentic user's turn, the file's sharing link when it is one.</param>
-    /// <param name="contentUrl">Browsable URL to the item, used to read it through Graph on an agentic user's turn. For an inline image, it is the image's Bot API location instead.</param>
+    /// <param name="contentUrl">Browsable URL to the item. Required on an agentic user's turn: read through Graph when there's no sharing link, and after a link read that fails with 400, 403 or 404. For an inline image, it is the image's Bot API location instead.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="priorFetchSucceeded">Whether an earlier fetch through the same handle already succeeded.</param>
     /// <param name="credential">The agentic user's Graph credential on an agentic user's turn, otherwise <c>null</c>.</param>
@@ -353,7 +353,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         try
         {
-            return await OpenGraphFileStreamAsync(sharingLink ?? contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: sharingLink is not null, route, span, cancellationToken).ConfigureAwait(false);
+            return sharingLink is null
+                ? await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: false, route, span, cancellationToken).ConfigureAwait(false)
+                : await ReadLinkFallingBackToContentUrlAsync(sharingLink, contentUrl, contentType, credential, span, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -361,6 +363,67 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             span?.SetStatus(ActivityStatusCode.Error);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Read a file by its sharing link, and when the link read gets a <c>400</c>, <c>403</c> or <c>404</c>, by its <c>contentUrl</c> once.
+    /// <para>When both reads fail with a status, the <c>contentUrl</c> read's error is thrown, with the link read's error as its <see cref="Exception.InnerException"/>.</para>
+    /// </summary>
+    private async Task<OpenedFileStream> ReadLinkFallingBackToContentUrlAsync(
+        Uri sharingLink,
+        Uri contentUrl,
+        string? contentType,
+        GraphCredential credential,
+        Activity? span,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OpenGraphFileStreamAsync(sharingLink, contentType, credential, AgenticUserGraphPrefer, isSharingLink: true, AppsTelemetry.FilesDownloadRoutes.Link, span, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception linkError) when (IsFallbackStatus(linkError, out int linkStatus, out string? linkCode))
+        {
+            string answer = string.IsNullOrEmpty(linkCode) ? $"status {linkStatus}" : $"status {linkStatus}, code {linkCode}";
+            _logger.LogWarning("files: the file's sharing link couldn't be read ({Answer}), so the SDK is reading its contentUrl on the developer's behalf", answer);
+
+            // The span records the read that produced the result, plus the link read's status.
+            span?.SetTag(AppsTelemetry.Tags.HttpResponseStatusCode, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorReason, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorCode, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadRoute, AppsTelemetry.FilesDownloadRoutes.Fallback);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadLinkStatus, linkStatus);
+
+            string suffix = $" The file's sharing link was also tried and failed ({answer}); see InnerException.";
+
+            try
+            {
+                return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, isSharingLink: false, AppsTelemetry.FilesDownloadRoutes.Fallback, span, cancellationToken).ConfigureAwait(false);
+            }
+            catch (FileAccessException contentUrlError)
+            {
+                throw new FileAccessException(contentUrlError, SentenceBreak(contentUrlError.Message) + suffix, linkError);
+            }
+            catch (FileDownloadException contentUrlError)
+            {
+                throw new FileDownloadException(contentUrlError, SentenceBreak(contentUrlError.Message) + suffix, linkError);
+            }
+        }
+    }
+
+    /// <summary>A period when <paramref name="message"/> doesn't already end with one, so a suffix starts a new sentence.</summary>
+    private static string SentenceBreak(string message) => message.EndsWith('.') ? string.Empty : ".";
+
+    /// <summary>Whether a failed link read is one the <c>contentUrl</c> read is tried after: a <c>403</c>, or a <c>400</c> or <c>404</c>.</summary>
+    private static bool IsFallbackStatus(Exception error, out int status, out string? errorCode)
+    {
+        (status, errorCode) = error switch
+        {
+            FileAccessException { Status: 403 } access => (access.Status, access.ErrorCode),
+            FileDownloadException { Status: 400 or 404 } download => (download.Status, download.ErrorCode),
+            _ => (0, null),
+        };
+
+        return status != 0;
     }
 
     private static readonly char[] AsciiWhitespace = [' ', '\t', '\n', '\v', '\f', '\r'];

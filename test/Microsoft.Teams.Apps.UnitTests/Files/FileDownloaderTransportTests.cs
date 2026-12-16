@@ -493,6 +493,52 @@ public class FileDownloaderTransportTests
         Assert.Contains($"User-Agent: teams.net/{TeamsBotApplication.Version}", Assert.Single(graph.RequestHeaders).Split(Environment.NewLine));
     }
 
+    /// <summary>When the fallback's <c>contentUrl</c> read gets no usable response from a real socket, the error's text carries neither the token nor either address.</summary>
+    [Fact]
+    public async Task KeepsTheTokenAndBothAddressesOutOfAFallbacksTransportError()
+    {
+        const string link = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12";
+        using LoopbackServer graph = new();
+        // A malformed status line fails the read at once; a socket closed with no bytes is retried, which this one-shot server would not answer.
+        Task serving = graph.ServeAsync(() => "not-http\r\n\r\n");
+        Uri root = new($"http://127.0.0.1:{graph.Port}");
+        LinkRefusedThenRealSocketHandler handler = new(GraphShare.EncodeSharingUrl(link)) { InnerHandler = new SocketsHttpHandler() };
+        GraphCredential credential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-real-agent-token"), root);
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            new Uri(link),
+            new Uri(ContentUrl),
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        string printed = error.ToString();
+        Assert.DoesNotContain("not-a-real-agent-token", printed, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(link), printed, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(ContentUrl), printed, StringComparison.Ordinal);
+    }
+
+    /// <summary>Refuses the sharing link read with a 403 over https, and sends every other request to a real socket.</summary>
+    private sealed class LinkRefusedThenRealSocketHandler(string encodedLink) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => request.RequestUri!.AbsolutePath.Contains(encodedLink, StringComparison.Ordinal)
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("""{"error":{"code":"accessDenied"}}""", Encoding.UTF8, "application/json"),
+                    RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/v1.0/shares/x/driveItem/content"),
+                })
+                : base.SendAsync(request, cancellationToken);
+    }
+
     [Fact]
     public void DiRegisteredClient_FollowsRedirectsThroughTheFileRedirectHandler()
     {

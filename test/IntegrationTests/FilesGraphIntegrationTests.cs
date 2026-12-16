@@ -295,8 +295,9 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
 
     /// <summary>
     /// An agentic user's turn reads a file through Graph in every scope, without asking for the bot's SharePoint token.
-    /// <para>The <c>downloadUrl</c> is a live first-party 401 with the query parameter of a pre-authorized URL, so a bot turn would send it.
-    /// A request to it would fail the test with <see cref="FileAccessException"/> rather than return the item's bytes.</para>
+    /// <para>The card carries the tenant from <c>AzureAd__TenantId</c>, as a bot's file card does, so its <c>downloadUrl</c> is left unread and the file is read through its <c>contentUrl</c>.
+    /// The test relies on <c>AzureAd__TenantId</c> being set.
+    /// The <c>downloadUrl</c> is a live first-party 401 with the query parameter of a pre-authorized URL, so a direct request to it would fail the test with <see cref="FileAccessException"/>.</para>
     /// </summary>
     [SkippableTheory(Timeout = 30000)]
     [InlineData("personal")]

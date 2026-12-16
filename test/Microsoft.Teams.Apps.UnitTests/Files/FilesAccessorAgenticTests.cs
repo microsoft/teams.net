@@ -158,6 +158,36 @@ public class FilesAccessorAgenticTests
     }
 
     /// <summary>
+    /// A bot's file card on an agentic user's turn that names no tenant carries the bot's pre-authorized <c>downloadUrl</c>, which Graph refuses as a sharing link, so the file is read through its <c>contentUrl</c> instead.
+    /// </summary>
+    [Fact]
+    public async Task FallsBackToTheContentUrl_ForABotsFileCardWithNoTenant_OnAnAgenticUserTurn()
+    {
+        string botDownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth";
+        List<Uri?> calls = [];
+        RefusingLinkHandler handler = new(GraphRead(botDownloadUrl), calls);
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = botDownloadUrl, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        DownloadedFile downloaded = await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal([GraphRead(botDownloadUrl), GraphRead(ContentUrl)], calls.Select(c => c!.OriginalString));
+        Assert.Equal(GraphRead(ContentUrl), downloaded.SourceUrl.OriginalString);
+    }
+
+    /// <summary>Answers the read at <paramref name="refused"/> with a 403, and every other read with bytes.</summary>
+    private sealed class RefusingLinkHandler(string refused, List<Uri?> calls) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            calls.Add(request.RequestUri);
+            return Task.FromResult(request.RequestUri!.OriginalString == refused
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"accessDenied","message":"Access denied."}}""") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes") });
+        }
+    }
+
+    /// <summary>
     /// A <c>downloadUrl</c> that isn't a URI is dropped, so on an agentic user's turn the file is still listed, with its metadata, and read through <c>contentUrl</c>.
     /// On a bot's turn the file has nothing to be read from, so it isn't listed.
     /// </summary>
