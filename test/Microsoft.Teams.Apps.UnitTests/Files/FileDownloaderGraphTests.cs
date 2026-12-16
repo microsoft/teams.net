@@ -43,6 +43,10 @@ public class FileDownloaderGraphTests
             {
                 response.Content = new StringContent(body ?? "bytes", Encoding.UTF8, "application/pdf");
             }
+            else if (status == HttpStatusCode.Found)
+            {
+                response.Headers.Location = new Uri(body!);
+            }
             else if (body is not null)
             {
                 response.Content = new StringContent(body);
@@ -380,6 +384,22 @@ public class FileDownloaderGraphTests
         await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
 
         Assert.Equal(["useGraphUrl"], Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task KeepsTheAgenticUsersTokenAndPrefer_OnARedirectToAnotherGraphUrl()
+    {
+        RecordingHandler handler = new((HttpStatusCode.Found, "https://graph.microsoft.com/v1.0/drives/d/items/i/content"), (HttpStatusCode.OK, null));
+        FileDownloader downloader = new(new HttpClient(new FileRedirectHandler { InnerHandler = handler }));
+
+        await using OpenedFileStream opened = await OpenAsync(downloader, null, ContentUrl, Agentic(handler));
+
+        Assert.Equal(2, handler.Calls.Count);
+        Assert.Contains("/shares/", handler.Calls[0].Url!.OriginalString, StringComparison.Ordinal);
+        Assert.Equal(new Uri("https://graph.microsoft.com/v1.0/drives/d/items/i/content"), handler.Calls[1].Url);
+        Assert.Equal("Bearer agent-token", handler.Calls[1].Authorization);
+        Assert.Equal(["useGraphUrl"], handler.Prefers[1]);
+        Assert.Equal("bytes", await new StreamReader(opened).ReadToEndAsync());
     }
 
     [Fact]
