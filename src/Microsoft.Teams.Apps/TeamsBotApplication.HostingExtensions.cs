@@ -166,6 +166,14 @@ public static class TeamsBotApplicationHostingExtensions
         // Graph token, or the Bot API token for inline images. .NET 8 logs header values at Trace unless the client
         // redacts them.
         services.AddHttpClient<Files.FileDownloader>()
+            .ConfigureHttpClient(static client =>
+            {
+                // One registration per configuration section shares this client, so the product is added once.
+                if (!client.DefaultRequestHeaders.UserAgent.Any(static value => value.Product?.Name == "teams.net"))
+                {
+                    client.DefaultRequestHeaders.UserAgent.ParseAdd(Core.Http.BotHttpClient.UserAgent);
+                }
+            })
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
             .AddHttpMessageHandler(() => new Files.FileRedirectHandler())
             .RedactLoggedHeaders(static _ => true);
