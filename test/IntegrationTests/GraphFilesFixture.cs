@@ -92,6 +92,7 @@ public sealed class GraphFilesFixture : IAsyncLifetime, IDisposable, ITestOutput
     private readonly IHttpClientFactory _httpClientFactory;
     private string? _seededDriveId;
     private string? _seededItemId;
+    private Task<(Uri? Link, string? Reason)>? _sharingLink;
 
     public GraphFilesFixture()
     {
@@ -311,6 +312,37 @@ public sealed class GraphFilesFixture : IAsyncLifetime, IDisposable, ITestOutput
         }
 
         UnavailableReason = "the item never resolved through /shares within 10 seconds";
+    }
+
+    /// <summary>
+    /// An organization-scoped view link to the seeded item, created once through Graph's <c>createLink</c>, or why there is none.
+    /// <para>The link goes when the item is deleted in <see cref="DisposeAsync"/>. Never write it to the test output.</para>
+    /// </summary>
+    public Task<(Uri? Link, string? Reason)> SharingLinkAsync() => _sharingLink ??= CreateSharingLinkAsync();
+
+    private async Task<(Uri? Link, string? Reason)> CreateSharingLinkAsync()
+    {
+        if (_seededDriveId is null || _seededItemId is null)
+        {
+            return (null, "no item was seeded, so there is no item to link (TEST_FILE_CONTENT_URL names one the fixture doesn't own)");
+        }
+
+        using HttpClient http = _httpClientFactory.CreateClient();
+        using HttpRequestMessage request = new(HttpMethod.Post, $"{Root}/v1.0/drives/{_seededDriveId}/items/{_seededItemId}/createLink")
+        {
+            Content = new StringContent("""{"type":"view","scope":"organization"}""", Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AgentToken);
+
+        using HttpResponseMessage response = await http.SendAsync(request).ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            return (null, $"createLink answered {(int)response.StatusCode}");
+        }
+
+        using JsonDocument created = JsonDocument.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+        return (new Uri(created.RootElement.GetProperty("link").GetProperty("webUrl").GetString()!), null);
     }
 
     public async Task DisposeAsync()
