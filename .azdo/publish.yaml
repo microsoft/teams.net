@@ -2,7 +2,7 @@
 # This pipeline publishes NuGet packages. Manually triggered only.
 # Parameters:
 #   - publishType: Internal (unsigned, TeamsSDKPreviews feed) or Public (ESRP-
-#     signed, nuget.org, requires approval).
+#     signed, nuget.org).
 #   - promoteView: Internal only. Feed view to promote the published packages to.
 #     None skips promotion. Promotion is one-way:
 #     Azure Artifacts has no demotion, so a view can only be cleaned up by
@@ -216,8 +216,8 @@ extends:
         displayName: 'Push Packages to nuget.org'
         dependsOn: Build_Test_Sign_Pack
         jobs:
-        - deployment: PushPackages
-          displayName: 'Manual Approval Required to Push Packages'
+        - job: PushPackages
+          displayName: 'Push Packages to nuget.org'
           templateContext:
             type: releaseJob
             isProduction: true
@@ -225,20 +225,15 @@ extends:
             - input: pipelineArtifact
               artifactName: Packages
               targetPath: '$(Pipeline.Workspace)/Packages'
-          environment:
-            name: 'teams-net-publish'
-          strategy:
-            runOnce:
-              deploy:
-                steps:
-                - checkout: none
-                - task: 1ES.PublishNuget@1
-                  displayName: 'Push Packages to nuget.org'
-                  inputs:
-                    useDotNetTask: false
-                    packagesToPush: '$(Pipeline.Workspace)/Packages/*.nupkg'
-                    packageParentPath: '$(Pipeline.Workspace)/Packages'
-                    nuGetFeedType: external
-                    publishFeedCredentials: 'Teams SDK service connection'
-                    publishPackageMetadata: true
-                    retryCountOnTaskFailure: 2
+          steps:
+          - checkout: none
+          - task: 1ES.PublishNuget@1
+            displayName: 'Push Packages to nuget.org'
+            inputs:
+              useDotNetTask: false
+              packagesToPush: '$(Pipeline.Workspace)/Packages/*.nupkg'
+              packageParentPath: '$(Pipeline.Workspace)/Packages'
+              nuGetFeedType: external
+              publishFeedCredentials: 'Teams SDK service connection'
+              publishPackageMetadata: true
+              retryCountOnTaskFailure: 2
