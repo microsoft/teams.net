@@ -802,6 +802,127 @@ public class FileDownloaderGraphTests
         Assert.DoesNotContain(".. The file's", error.Message, StringComparison.Ordinal);
     }
 
+    private const string LinkWithQuery = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12";
+    private const string LinkPath = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF";
+
+    /// <summary>Answers the read of <see cref="LinkWithQuery"/> with <paramref name="status"/> and Graph's <paramref name="message"/>, and the <c>contentUrl</c> read with <paramref name="contentUrlStatus"/>.</summary>
+    private static HostScriptedHandler GraphSays(HttpStatusCode status, string message, HttpStatusCode contentUrlStatus)
+        => new(r => r.RequestUri!.OriginalString.Contains(GraphShare.EncodeSharingUrl(LinkWithQuery), StringComparison.Ordinal)
+            ? new HttpResponseMessage(status) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message } }), Encoding.UTF8, "application/json") }
+            : contentUrlStatus == HttpStatusCode.OK ? Bytes() : GraphError(contentUrlStatus, "accessDenied"));
+
+    /// <summary>On a sharing link read, Graph's text keeps the link, the link without its query, and its encoded form out of the error's details and message.</summary>
+    [Theory]
+    [InlineData("The Web application at " + LinkWithQuery + " could not be found.")]
+    [InlineData("The Web application at " + LinkPath + " could not be found.")]
+    [InlineData("The Web application at https://CONTOSO-MY.SHAREPOINT.COM/:b:/g/personal/a/EaBcDeF could not be found.")]
+    [InlineData("The Web application at https://contoso-my.sharepoint.com:443/:b:/g/personal/a/EaBcDeF/ could not be found.")]
+    [InlineData(@"The Web application at https:\/\/contoso-my.sharepoint.com\/:b:\/g\/personal\/a\/EaBcDeF could not be found.")]
+    [InlineData("The share {encoded} could not be found.")]
+    [InlineData("{padding} The Web application at " + LinkWithQuery + " could not be found.")]
+    public async Task KeepsTheLinkOutOfGraphsText_OnALinkRead(string message)
+    {
+        message = message
+            .Replace("{encoded}", GraphShare.EncodeSharingUrl(LinkWithQuery), StringComparison.Ordinal)
+            .Replace("{padding}", new string('x', 1940), StringComparison.Ordinal);
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(GraphSays(HttpStatusCode.NotFound, message, HttpStatusCode.NotFound))), new Uri(LinkWithQuery), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        FileDownloadException linkError = Assert.IsType<FileDownloadException>(error.InnerException);
+        foreach (string text in new[] { linkError.Details ?? string.Empty, linkError.Message, error.Message })
+        {
+            Assert.DoesNotMatch("(?i)EaBcDeF|xYz12|personal", text);
+            Assert.DoesNotContain(GraphShare.EncodeSharingUrl(LinkWithQuery), text, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("redacted", linkError.Details, StringComparison.Ordinal);
+
+        if (message.StartsWith('x'))
+        {
+            // The error body was cut inside the link, so the text ends before Graph's last words.
+            Assert.DoesNotContain("could not be found", linkError.Details, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>Graph echoes an apostrophe in a file name as is, so the address is redacted past it.</summary>
+    [Fact]
+    public async Task RedactsAnAddressWithAnApostrophe_AsGraphEchoesIt()
+    {
+        string message = "The Web application at https://contoso-my.sharepoint.com/personal/a/Documents/Bob's%20Q4%20plan.docx could not be found. Verify that you have typed the URL correctly.";
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(GraphSays(HttpStatusCode.Forbidden, message, HttpStatusCode.Forbidden))), new Uri(LinkWithQuery), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: The Web application at redacted could not be found. Verify that you have typed the URL correctly.", Assert.IsType<FileAccessException>(error.InnerException).Details);
+    }
+
+    /// <summary>Every copy of the link and of its encoded form is replaced.</summary>
+    [Fact]
+    public async Task ReplacesEveryCopyOfTheLink_OnALinkRead()
+    {
+        string encoded = GraphShare.EncodeSharingUrl(LinkWithQuery);
+        string message = $"The share {encoded} and {encoded}: the Web application at {LinkWithQuery} and {LinkPath} could not be found.";
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(GraphSays(HttpStatusCode.Forbidden, message, HttpStatusCode.Forbidden))), new Uri(LinkWithQuery), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: The share redacted and redacted: the Web application at redacted and redacted could not be found.", Assert.IsType<FileAccessException>(error.InnerException).Details);
+    }
+
+    /// <summary>A host with regular expression characters, such as an IPv6 address, is matched as written, so a lookalike address is kept.</summary>
+    [Fact]
+    public async Task MatchesTheLinksHostAsWritten()
+    {
+        const string link = "https://[::1]/:b:/g/personal/a/EaBcDeF";
+        HostScriptedHandler inner = new(r => r.RequestUri!.OriginalString.Contains(GraphShare.EncodeSharingUrl(link), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message = "Not at https://[::1]/:b:/g/personal/a/EaBcDeF or https://1/keep." } }), Encoding.UTF8, "application/json") }
+            : GraphError(HttpStatusCode.Forbidden, "accessDenied"));
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), new Uri(link), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: Not at redacted or https://1/keep.", Assert.IsType<FileAccessException>(error.InnerException).Details);
+    }
+
+    /// <summary>A link on an international host is matched in its punycode form, the form a browser's URL parser gives.</summary>
+    [Fact]
+    public async Task MatchesAnInternationalHostInPunycode()
+    {
+        const string link = "https://bücher.example/:b:/g/personal/a/EaBcDeF";
+        HostScriptedHandler inner = new(r => r.RequestUri!.OriginalString.Contains(GraphShare.EncodeSharingUrl(link), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { error = new { code = "itemNotFound", message = "Not at https://xn--bcher-kva.example/:b:/g/personal/a/EaBcDeF." } }), Encoding.UTF8, "application/json") }
+            : GraphError(HttpStatusCode.Forbidden, "accessDenied"));
+
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), new Uri(link), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: Not at redacted", Assert.IsType<FileAccessException>(error.InnerException).Details);
+    }
+
+    /// <summary>A refused link read's details keep the link out too.</summary>
+    [Fact]
+    public async Task KeepsTheLinkOutOfARefusedLinkReadsDetails()
+    {
+        FileAccessException error = await Assert.ThrowsAsync<FileAccessException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(GraphSays(HttpStatusCode.Forbidden, "The Web application at " + LinkWithQuery + " could not be found.", HttpStatusCode.Forbidden))), new Uri(LinkWithQuery), ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: The Web application at redacted could not be found.", Assert.IsType<FileAccessException>(error.InnerException).Details);
+    }
+
+    /// <summary>A <c>contentUrl</c> read's text is kept as Graph sent it.</summary>
+    [Fact]
+    public async Task KeepsAContentUrlReadsTextAsGraphSentIt()
+    {
+        string message = "The Web application at " + ContentUrl.OriginalString + " could not be found.";
+        HostScriptedHandler inner = new(_ => new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"error\":{\"code\":\"itemNotFound\",\"message\":\"" + message + "\"}}", Encoding.UTF8, "application/json") });
+
+        FileDownloadException error = await Assert.ThrowsAsync<FileDownloadException>(
+            () => OpenAsync(new FileDownloader(new HttpClient(inner)), null, ContentUrl, Credential(FileActor.AgenticUser, "agent-token")));
+
+        Assert.Equal("itemNotFound: " + message, error.Details);
+    }
+
     /// <summary>A link read error without a code says only its status in the suffix.</summary>
     [Fact]
     public async Task SaysOnlyTheStatus_WhenTheLinkErrorHasNoCode()

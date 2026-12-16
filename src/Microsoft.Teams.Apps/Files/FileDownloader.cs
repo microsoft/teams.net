@@ -141,6 +141,12 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>A JSON content type, including <c>+json</c> types and SharePoint's <c>;odata=</c> parameters. The same pattern as the TypeScript and Python SDKs.</summary>
     private static readonly Regex JsonContentType = new(@"[/+]json\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    /// <summary>How long a redaction pattern may run on Graph's text.</summary>
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
+    /// <summary>An encoded sharing link, as Graph's <c>/shares</c> path takes it.</summary>
+    private static readonly Regex EncodedSharingLink = new("u![A-Za-z0-9_-]+", RegexOptions.CultureInvariant, RegexTimeout);
+
     /// <summary>The query parameter that makes a download URL pre-authorized.</summary>
     private const string PreAuthorizedParameter = "tempauth";
 
@@ -763,7 +769,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 // Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
                 string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                string? details = ExtractServiceError(body);
+                string? details = ServiceTextOf(body, isSharingLink, sharingUrl);
                 string? errorCode = ExtractServiceErrorCode(body);
                 errorReason = AppsTelemetry.FilesDownloadErrorReasons.Refused;
                 recordedErrorCode = errorCode;
@@ -786,7 +792,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 FileDownloadReason reason = DownloadReasonOf(status, retryAfter);
                 errorReason = ErrorReasonTag(reason);
                 recordedErrorCode = ExtractServiceErrorCode(body);
-                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ExtractServiceError(body));
+                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ServiceTextOf(body, isSharingLink, sharingUrl));
             }
 
             string resolvedContentType = response.Content.Headers.ContentType?.ToString()
@@ -844,6 +850,35 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
 
         AppsTelemetry.FilesDownloadRequests.Add(1, tags);
+    }
+
+    /// <summary>
+    /// The service's text from an error body.
+    /// On a sharing link read, any address on the link's host and any encoded sharing link are replaced by <c>redacted</c>.
+    /// </summary>
+    private static string? ServiceTextOf(string? body, bool isSharingLink, Uri link)
+    {
+        string? text = ExtractServiceError(body);
+        if (string.IsNullOrEmpty(text) || !isSharingLink)
+        {
+            return text;
+        }
+
+        // The host as a browser's URL parser gives it: lowercase, an international name in punycode, an IPv6 address in brackets.
+        string host = link.HostNameType == UriHostNameType.IPv6 ? link.Host : link.IdnHost;
+
+        try
+        {
+            string encoded = EncodedSharingLink.Replace(text, "redacted");
+
+            // A slash may arrive JSON-escaped when the body was too long to parse.
+            return Regex.Replace(encoded, @"https?:\\?/\\?/" + Regex.Escape(host) + @"[^\s""<>]*", "redacted", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Text that couldn't be redacted in time is left out, so the error keeps its type and never carries the link.
+            return null;
+        }
     }
 
     /// <summary>Whether a response came from a different host or port than the one requested. An unknown final URL counts as the same host.</summary>

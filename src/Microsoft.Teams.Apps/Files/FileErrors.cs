@@ -243,7 +243,11 @@ public class FileDownloadException : HttpRequestException
     /// <summary>The <c>Retry-After</c> header's value, either seconds or an HTTP date, when it was given.</summary>
     public string? RetryAfter { get; }
 
-    /// <summary>What the service said, verbatim and truncated, on a Graph read. Also appended to the message.</summary>
+    /// <summary>
+    /// What the service said, truncated, on a Graph read.
+    /// On a sharing link read, any address on the link's host and any <c>u!</c> encoded link in it are replaced by <c>redacted</c>.
+    /// Also appended to the message.
+    /// </summary>
     public string? Details { get; }
 
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with the reason, the response's status, the service's error code and the <c>Retry-After</c> value.</summary>
@@ -465,7 +469,8 @@ public class FileAccessException : FileException
     public FileActor? Actor { get; }
 
     /// <summary>
-    /// What the storage service itself said, verbatim and truncated, when it said anything.
+    /// What the storage service itself said, truncated, when it said anything.
+    /// On a sharing link read, any address on the link's host and any <c>u!</c> encoded link in it are replaced by <c>redacted</c>.
     /// <para>A <c>403</c> covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with <c>403</c>, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.</para>
     /// </summary>
     public string? Details { get; }
