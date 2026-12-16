@@ -371,7 +371,7 @@ public class FileDownloaderGraphTests
     [InlineData("personal")]
     [InlineData("groupChat")]
     [InlineData("channel")]
-    public async Task AsksGraphToReturnTheBytesDirectly_InAPreferHeader_OnAnAgenticUserTurn(string scope)
+    public async Task SendsAPreferHeader_OnAnAgenticUsersGraphRead(string scope)
     {
         RecordingHandler handler = new((HttpStatusCode.OK, null));
 
