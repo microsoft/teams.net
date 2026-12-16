@@ -121,7 +121,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     // Shared by apps built outside DI, where there is no factory to ask. Static so it is created once and never
     // disposed, which is the supported lifetime for a long-lived HttpClient.
     // Built the same way as the DI typed client, so a same-host redirect keeps its Authorization here too.
-    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } });
+    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } })
+    {
+        DefaultRequestHeaders = { { "User-Agent", Core.Http.BotHttpClient.UserAgent } },
+    };
 
     /// <summary>How much of an error body to keep.</summary>
     private const int ErrorBodyLimit = 2048;

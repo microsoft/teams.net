@@ -17,6 +17,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="Microsoft.Teams.Apps" />
 		<InternalsVisibleTo Include="Microsoft.Teams.Apps.UnitTests" />
 		<InternalsVisibleTo Include="Microsoft.Teams.Core.UnitTests" />
 		<InternalsVisibleTo Include="Microsoft.Teams.M365Extensions" />
