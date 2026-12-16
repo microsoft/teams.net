@@ -47,6 +47,70 @@ public class FilesCredentialTests
         Assert.Equal("agentic-token", await credential.GetTokenAsync());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void MarksAnAgenticAppInstance_WhenTheAgenticIdentityHasNoAgenticUserId(string? agenticUserId)
+    {
+        AgenticIdentity instance = new() { AgenticAppId = "agentic-app-1", AgenticUserId = agenticUserId, TenantId = "tenant-1" };
+
+        GraphCredential credential = FilesCredential.Select(
+            instance,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"));
+
+        Assert.Equal(FileActor.AgenticUser, credential.Actor);
+        Assert.True(credential.AgenticAppInstance);
+    }
+
+    [Fact]
+    public void DoesNotMarkAnAgenticAppInstance_WhenTheAgenticIdentityHasAnAgenticUserId()
+    {
+        GraphCredential credential = FilesCredential.Select(
+            Agentic,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"));
+
+        Assert.False(credential.AgenticAppInstance);
+    }
+
+    [Theory]
+    [InlineData("agenticUser")]
+    [InlineData("AGENTICUSER")]
+    [InlineData("agenticuser")]
+    public async Task ReadsAsTheAgenticUser_WhenTheRecipientRoleIsAgenticUser_InAnyLetterCase(string role)
+    {
+        GraphCredential credential = FilesCredential.Select(
+            agenticIdentity: null,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"),
+            recipientRole: role);
+
+        Assert.Equal(FileActor.AgenticUser, credential.Actor);
+        Assert.False(credential.AgenticAppInstance);
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => credential.GetTokenAsync());
+        Assert.Equal("agentic user recipient has no agentic app ID or agentic user ID", error.Message);
+    }
+
+    [Fact]
+    public void KeepsAnAgenticAppInstance_WhenTheRecipientRoleIsNotAgenticUser()
+    {
+        AgenticIdentity instance = new() { AgenticAppId = "agentic-app-1", TenantId = "tenant-1" };
+
+        GraphCredential credential = FilesCredential.Select(
+            instance,
+            graphBaseUrlRoot: null,
+            getAppGraphToken: _ => Token("app-token"),
+            getAgenticGraphToken: (_, _) => Token("agentic-token"),
+            recipientRole: "agenticAppInstance");
+
+        Assert.Equal(FileActor.AgenticUser, credential.Actor);
+        Assert.True(credential.AgenticAppInstance);
+    }
+
     [Fact]
     public async Task NeverFallsBackToTheAppToken_ForAnAgenticIdentity()
     {

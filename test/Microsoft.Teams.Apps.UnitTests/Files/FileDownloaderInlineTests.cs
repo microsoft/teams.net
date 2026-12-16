@@ -26,9 +26,12 @@ public class FileDownloaderInlineTests
     {
         public List<(Uri? Url, string? Authorization)> Calls { get; } = [];
 
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls.Add((request.RequestUri, request.Headers.Authorization?.ToString()));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
 
             HttpResponseMessage response = new(status);
 
@@ -80,6 +83,7 @@ public class FileDownloaderInlineTests
         (Uri? url, string? authorization) = Assert.Single(handler.Calls);
         Assert.Equal(new Uri(ContentUrl), url);
         Assert.Equal("Bearer bot-api-token", authorization);
+        Assert.Empty(Assert.Single(handler.Prefers));
     }
 
     public static TheoryData<string, byte[], string, string> RecognizedBytes => new()

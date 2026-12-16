@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -117,16 +118,25 @@ public sealed class OpenedFileStream : Stream
 /// <param name="logger">Logger used to record which route produced the bytes. Which route ran is otherwise invisible from outside, and the two routes fail in different ways, so a developer diagnosing a download has no way to tell them apart without it.</param>
 public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader>? logger = null)
 {
+    /// <summary>The <c>User-Agent</c> file reads send, the same value as the SDK's other HTTP calls.</summary>
+    internal const string UserAgent = "teams.net/" + ThisAssembly.NuGetPackageVersion;
+
     // Shared by apps built outside DI, where there is no factory to ask. Static so it is created once and never
     // disposed, which is the supported lifetime for a long-lived HttpClient.
     // Built the same way as the DI typed client, so a same-host redirect keeps its Authorization here too.
-    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } });
+    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } })
+    {
+        DefaultRequestHeaders = { { "User-Agent", UserAgent } },
+    };
 
     /// <summary>How much of an error body to keep.</summary>
     private const int ErrorBodyLimit = 2048;
 
     private readonly HttpClient _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
     private readonly ILogger _logger = logger ?? NullLogger<FileDownloader>.Instance;
+
+    /// <summary>The <c>Prefer</c> value sent on Graph reads on an agentic user's turn.</summary>
+    private const string AgenticUserGraphPrefer = "useGraphUrl";
 
     /// <summary>
     /// A downloader backed by a process-wide <see cref="HttpClient"/>, for apps constructed directly rather than through the hosting extensions.
@@ -138,7 +148,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     internal bool UsesSharedClient => ReferenceEquals(_httpClient, SharedClient);
 
     /// <summary>
-    /// Whether a file that arrived with only a <c>contentUrl</c> may be read through Graph in this scope, as this actor.
+    /// Whether a file may be read through Graph via its <c>contentUrl</c> in this scope, as this actor.
     /// <para>Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file <see cref="FilesAccessor.ListAsync(CancellationToken)"/> surfaces on its <c>contentUrl</c> is always one <see cref="IncomingFile.DownloadAsync"/> will open. <c>personal</c> is open to every actor. <c>groupChat</c> and <c>channel</c> are open only to an agentic user, the only identity the platform delivers files to there at this time. Any other scope stays closed.</para>
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
@@ -153,6 +163,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         return actor == FileActor.AgenticUser && (scope == ConversationType.GroupChat || scope == ConversationType.Channel);
     }
 
+    /// <summary>Whether the turn is an agentic user's, and not an agentic app instance's.</summary>
+    internal static bool IsAgenticUserTurn([NotNullWhen(true)] GraphCredential? credential)
+        => credential?.Actor == FileActor.AgenticUser && !credential.AgenticAppInstance;
+
     /// <summary>Open a byte stream for an inbound file through its pre-authorized download URL. Only <c>personal</c> opens this way, and every other scope throws <see cref="FileScopeNotSupportedException"/>: the Graph route that serves an agentic user's <c>groupChat</c> and <c>channel</c> files needs the <c>contentUrl</c> and credential that only the full overload takes.</summary>
     public Task<OpenedFileStream> OpenFileStreamAsync(
         ConversationType? scope,
@@ -163,12 +177,12 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         => OpenFileStreamAsync(scope, downloadUrl, contentUrl: null, contentType, priorFetchSucceeded, credential: null, cancellationToken);
 
     /// <summary>
-    /// Open a byte stream for an inbound file, resolving it through Microsoft Graph when the pre-authorized download URL is absent.
-    /// <para><c>personal</c> takes either route. In <c>groupChat</c> and <c>channel</c> the platform delivers file attachments only to an agentic user, each carrying just a <c>contentUrl</c>, so they open only through Graph, as <c>IsGraphRouteOpen</c> decides. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// Open a byte stream for an inbound file, resolving it through Microsoft Graph when the pre-authorized download URL is absent, or on an agentic user's turn.
+    /// <para>On an agentic user's turn, a file opens through Graph via its <c>contentUrl</c>, in the scopes <c>IsGraphRouteOpen</c> allows. Otherwise <c>personal</c> takes either route. In <c>groupChat</c> and <c>channel</c> the platform delivers file attachments only to an agentic user, each carrying just a <c>contentUrl</c>, so they open only through Graph, as <c>IsGraphRouteOpen</c> decides. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
     /// <param name="downloadUrl">Short-lived, pre-authorized download URL (personal scope).</param>
-    /// <param name="contentUrl">Browsable URL to the item, used as the Graph sharing locator when no <paramref name="downloadUrl"/> is present.</param>
+    /// <param name="contentUrl">Browsable URL to the item, used as the Graph sharing locator when no <paramref name="downloadUrl"/> is present, or on an agentic user's turn.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="priorFetchSucceeded">Whether an earlier fetch through the same handle already succeeded.</param>
     /// <param name="credential">Credential used for the Graph fetch path. Absent means no Graph route is available, so an expired URL cannot be recovered.</param>
@@ -190,7 +204,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
     /// <param name="downloadUrl">Short-lived, pre-authorized download URL (personal scope).</param>
-    /// <param name="contentUrl">Browsable URL to the item, used as the Graph sharing locator when no <paramref name="downloadUrl"/> is present. For an inline image, it is the image's Bot API location instead.</param>
+    /// <param name="contentUrl">Browsable URL to the item, used as the Graph sharing locator when no <paramref name="downloadUrl"/> is present, or on an agentic user's turn. For an inline image, it is the image's Bot API location instead.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="priorFetchSucceeded">Whether an earlier fetch through the same handle already succeeded.</param>
     /// <param name="credential">Credential used for the Graph fetch path. Absent means no Graph route is available, so an expired URL cannot be recovered.</param>
@@ -214,6 +228,16 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             return OpenInlineImageStreamAsync(contentUrl, contentType, botApiCredential, cancellationToken);
         }
 
+        if (IsAgenticUserTurn(credential))
+        {
+            if (!IsGraphRouteOpen(scope, credential.Actor))
+            {
+                throw new FileScopeNotSupportedException(scope);
+            }
+
+            return OpenAgenticFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+        }
+
         if (scope == ConversationType.Personal)
         {
             return OpenPersonalFileStreamAsync(downloadUrl, contentUrl, contentType, priorFetchSucceeded, credential, cancellationToken);
@@ -222,10 +246,25 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && IsGraphRouteOpen(scope, credential?.Actor))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
+    }
+
+    /// <summary>Read a file on an agentic user's turn, through Graph via its <c>contentUrl</c>, as the agentic user.</summary>
+    private async Task<OpenedFileStream> OpenAgenticFileStreamAsync(
+        Uri? contentUrl,
+        string? contentType,
+        GraphCredential credential,
+        CancellationToken cancellationToken)
+    {
+        if (contentUrl is null)
+        {
+            throw new InvalidOperationException("cannot download file: no content URL is available");
+        }
+
+        return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<OpenedFileStream> OpenPersonalFileStreamAsync(
@@ -236,7 +275,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         GraphCredential? credential,
         CancellationToken cancellationToken)
     {
-        // The Agentic User case: a browsable `contentUrl` arrives in place of a `downloadUrl`, so Graph is the only route to the bytes.
+        // A browsable `contentUrl` arrives in place of a `downloadUrl`, so Graph is the only route to the bytes.
         if (downloadUrl is null)
         {
             if (contentUrl is null)
@@ -244,7 +283,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 throw new InvalidOperationException("cannot download personal file: no download URL is available");
             }
 
-            return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken).ConfigureAwait(false);
+            return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, cancellationToken).ConfigureAwait(false);
         }
 
         if (!downloadUrl.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
@@ -302,11 +341,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="sharingUrl">Browsable URL to the item, used as the Graph sharing locator.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="credential">Credential used for the Graph fetch.</param>
+    /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
         Uri sharingUrl,
         string? contentType,
         GraphCredential? credential,
+        string? prefer,
         CancellationToken cancellationToken)
     {
         FileActor? actor = credential?.Actor;
@@ -324,6 +365,11 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         using HttpRequestMessage request = new(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        if (prefer is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Prefer", prefer);
+        }
 
         HttpResponseMessage response = await _httpClient
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)

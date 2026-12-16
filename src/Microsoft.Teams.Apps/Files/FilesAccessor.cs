@@ -229,12 +229,16 @@ public sealed class FilesAccessor
         Uri? contentUrl = attachment.ContentUrl;
         string? name = attachment.Name;
 
-        // The Agentic User shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment rather than an agentic one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+        // On a turn that isn't an agentic user's, the Graph route takes only this shape: `content` that parsed and declares no `downloadUrl` at all. Content that failed to parse, or that declares a `downloadUrl` too malformed to use, is a broken attachment. Both are excluded from the Graph route because both were skipped before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged untrustworthy.
         bool isAgenticShape = content is not null && !declaresDownloadUrl;
 
-        // `downloadUrl` is fetched directly. A `contentUrl` without one is the agentic user case and resolves through Graph, only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope. The `downloadUrl` branch keeps its existing scope behavior.
+        // On an agentic user's turn a file is read through Graph via its `contentUrl`, so it is listed whether or not it has a `downloadUrl`.
+        // Otherwise `downloadUrl` is fetched directly, and a `contentUrl` without one resolves through Graph, only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope. The `downloadUrl` branch keeps its existing scope behavior.
+        bool agenticUserTurn = FileDownloader.IsAgenticUserTurn(_credential);
         bool hasLocator = downloadUrl is not null || contentUrl is not null;
-        bool canFetch = downloadUrl is not null || (FileDownloader.IsGraphRouteOpen(scope, _credential?.Actor) && isAgenticShape && contentUrl is not null);
+        bool canFetch = agenticUserTurn
+            ? content is not null && contentUrl is not null && FileDownloader.IsGraphRouteOpen(scope, FileActor.AgenticUser)
+            : downloadUrl is not null || (FileDownloader.IsGraphRouteOpen(scope, _credential?.Actor) && isAgenticShape && contentUrl is not null);
 
         if (!canFetch || string.IsNullOrEmpty(name))
         {
@@ -245,6 +249,12 @@ public sealed class FilesAccessor
                     "files: skipping file.download.info attachment at index {Index}; missing {Missing}",
                     index,
                     string.IsNullOrEmpty(name) ? "name" : "a download or content URL");
+            }
+            else if (agenticUserTurn && contentUrl is null)
+            {
+                _logger.LogDebug(
+                    "files: skipping file.download.info attachment at index {Index}; it has no content URL",
+                    index);
             }
             else
             {
@@ -273,7 +283,7 @@ public sealed class FilesAccessor
 
     /// <summary>
     /// Coerce an attachment's <c>Content</c> (already-typed, a <see cref="JsonElement"/> from the wire, or another object) into a <see cref="FileDownloadInfo"/>. Returns <c>null</c> on malformed content so the caller can skip it rather than throw.
-    /// <para><c>DeclaresDownloadUrl</c> reports whether the payload carried a <c>downloadUrl</c> at all, which a null <see cref="FileDownloadInfo.DownloadUrl"/> cannot express: one means the field was absent, as it is for an Agentic User, and the other means it was present but unusable. Only the first is a shape the Graph route serves.</para>
+    /// <para><c>DeclaresDownloadUrl</c> reports whether the payload carried a <c>downloadUrl</c> at all, which a null <see cref="FileDownloadInfo.DownloadUrl"/> cannot express: one means the field was absent, as it is for an Agentic User, and the other means it was present but unusable. Only the first is a shape the Graph route serves on a turn that isn't an agentic user's.</para>
     /// </summary>
     private static (FileDownloadInfo? Content, bool DeclaresDownloadUrl) AsFileDownloadInfo(object? content)
     {

@@ -347,6 +347,67 @@ public class FileDownloaderTransportTests
         }
     }
 
+    /// <summary>The downloader's client sends the SDK's <c>User-Agent</c> once, on the first request and on a redirect hop, however many configuration sections register the app.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task DiRegisteredClient_SendsTheSdksUserAgent_AcrossARedirect(int registrations)
+    {
+        using LoopbackServer origin = new();
+        Task serving = origin.ServeAsync(() => LoopbackServer.Redirect($"http://127.0.0.1:{origin.Port}/next"), LoopbackServer.Ok);
+
+        ServiceCollection services = new();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureAd:ClientId"] = "files-transport-client-id",
+                ["AzureAd:TenantId"] = "files-transport-tenant-id",
+                ["SecondBot:ClientId"] = "files-transport-second-client-id",
+                ["SecondBot:TenantId"] = "files-transport-tenant-id",
+            })
+            .Build());
+        services.AddLogging();
+        services.AddTeamsBotApplication();
+        if (registrations == 2)
+        {
+            services.AddTeamsBotApplication("SecondBot");
+        }
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+        HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
+
+        using HttpResponseMessage response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, new Uri($"http://127.0.0.1:{origin.Port}/start"))).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(2, origin.RequestHeaders.Count);
+        Assert.All(origin.RequestHeaders, headers => Assert.Contains($"User-Agent: teams.net/{TeamsBotApplication.Version}", headers.Split(Environment.NewLine)));
+    }
+
+    /// <summary>An app built outside DI sends the SDK's <c>User-Agent</c> on its file reads too.</summary>
+    [Fact]
+    public async Task SharedClient_SendsTheSdksUserAgent()
+    {
+        using LoopbackServer graph = new();
+        Task serving = graph.ServeAsync(LoopbackServer.Ok);
+        GraphCredential credential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-jwt"), new Uri($"http://127.0.0.1:{graph.Port}"));
+
+        // A loopback Graph root answers over http, which the downloader refuses only once the response is in.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => FileDownloader.CreateDefault().OpenFileStreamAsync(
+            ConversationType.Personal,
+            downloadUrl: null,
+            new Uri(ContentUrl),
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Contains($"User-Agent: teams.net/{TeamsBotApplication.Version}", Assert.Single(graph.RequestHeaders).Split(Environment.NewLine));
+    }
+
     [Fact]
     public void DiRegisteredClient_FollowsRedirectsThroughTheFileRedirectHandler()
     {

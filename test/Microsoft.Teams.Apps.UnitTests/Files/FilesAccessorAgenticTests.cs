@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Apps.Schema;
@@ -22,6 +23,8 @@ public class FilesAccessorAgenticTests
     private static readonly GraphCredential AppCredential = new(FileActor.App, _ => Task.FromResult<string?>("app-token"));
 
     private static readonly GraphCredential AgenticCredential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("agent-token"));
+
+    private static readonly GraphCredential AgenticAppInstanceCredential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>(null)) { AgenticAppInstance = true };
 
     /// <summary>An attachment shaped the way the platform sends one to an Agentic User: a browsable <c>contentUrl</c>, and no <c>downloadUrl</c> anywhere in <c>content</c>.</summary>
     private static TeamsAttachment AgenticAttachment(
@@ -123,6 +126,65 @@ public class FilesAccessorAgenticTests
     }
 
     [Fact]
+    public async Task SkipsAnAttachmentWithOnlyADownloadUrlOnAnAgenticUserTurnWhichDownloadAsyncCouldNotOpen()
+    {
+        TeamsAttachment attachment = AgenticAttachment(contentUrl: null, content: new FileDownloadInfo
+        {
+            DownloadUrl = new Uri("https://download.example/r.pdf?tempauth=abc"),
+            FileType = "pdf",
+        });
+
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, Downloader, AgenticCredential);
+
+        Assert.Empty(await accessor.ListAsync());
+    }
+
+    [Fact]
+    public async Task SurfacesAnAttachmentWithOnlyADownloadUrlOnAnAgenticAppInstanceTurnAsTheBotRuleDoes()
+    {
+        TeamsAttachment attachment = AgenticAttachment(contentUrl: null, content: new FileDownloadInfo
+        {
+            DownloadUrl = new Uri("https://download.example/r.pdf?tempauth=abc"),
+            FileType = "pdf",
+        });
+
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, Downloader, AgenticAppInstanceCredential);
+
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+
+        Assert.Equal(new Uri("https://download.example/r.pdf?tempauth=abc"), file.DownloadUrl);
+    }
+
+    [Fact]
+    public async Task LogsThatTheFileHasNoContentUrlWhenSkippingItOnAnAgenticUserTurn()
+    {
+        TeamsAttachment attachment = AgenticAttachment(contentUrl: null, content: new FileDownloadInfo
+        {
+            DownloadUrl = new Uri("https://download.example/r.pdf?tempauth=abc"),
+            FileType = "pdf",
+        });
+        RecordingLogger log = new();
+
+        Assert.Empty(await new FilesAccessor(ActivityWith([attachment]), log, Downloader, AgenticCredential).ListAsync());
+
+        Assert.Equal("files: skipping file.download.info attachment at index 0; it has no content URL", Assert.Single(log.Messages));
+    }
+
+    [Fact]
+    public async Task SkipsAnAttachmentCarryingADownloadUrlInAScopeAnAgenticUserTurnDoesNotSupport()
+    {
+        TeamsAttachment attachment = AgenticAttachment(content: new FileDownloadInfo
+        {
+            DownloadUrl = new Uri("https://download.example/r.pdf?tempauth=abc"),
+            FileType = "pdf",
+        });
+
+        FilesAccessor accessor = new(ActivityWith([attachment], "meeting"), Log, Downloader, AgenticCredential);
+
+        Assert.Empty(await accessor.ListAsync());
+    }
+
+    [Fact]
     public async Task SkipsAnAttachmentWithNeitherUrl()
     {
         FilesAccessor accessor = new(ActivityWith([AgenticAttachment(contentUrl: null)]), Log, Downloader);
@@ -159,6 +221,18 @@ public class FilesAccessorAgenticTests
         IncomingFile file = Assert.Single(await accessor.ListAsync());
 
         Assert.Same(credential, file.Credential);
+    }
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
     }
     /// <summary>An attachment whose <c>content</c> is raw wire JSON rather than a typed model, which is the only way to express a wrong-typed field.</summary>
     private static TeamsAttachment RawContentAttachment(object content)
@@ -204,12 +278,36 @@ public class FilesAccessorAgenticTests
     [Fact]
     public async Task DoesNotOpenTheGraphRouteWhenTheDownloadUrlIsWrongTyped()
     {
-        // A declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route applies in any scope. Falling to Graph here would resolve a payload already judged malformed, and would do it on whichever identity the turn happens to carry.
+        // On a turn that isn't an agentic user's, a declared `downloadUrl` the SDK could not use is a broken attachment, not the agentic shape, so no route applies in any scope. Falling to Graph here would resolve a payload already judged malformed, and would do it on whichever identity the turn happens to carry.
         TeamsAttachment attachment = RawContentAttachment(
             new { downloadUrl = 42, uniqueId = "odsp-unique-id", fileType = "pdf" });
 
         Assert.Empty(await new FilesAccessor(ActivityWith([attachment], "groupChat"), Log, Downloader).ListAsync());
         Assert.Empty(await new FilesAccessor(ActivityWith([attachment]), Log, Downloader).ListAsync());
+    }
+
+    [Fact]
+    public async Task SurfacesAnAttachmentWhoseDownloadUrlIsWrongTypedOnAnAgenticUserTurn()
+    {
+        TeamsAttachment attachment = RawContentAttachment(
+            new { downloadUrl = 42, uniqueId = "odsp-unique-id", fileType = "pdf" });
+
+        FilesAccessor accessor = new(ActivityWith([attachment], "groupChat"), Log, Downloader, AgenticCredential);
+
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+
+        Assert.Equal(new Uri(ContentUrl), file.ContentUrl);
+    }
+
+    [Fact]
+    public async Task SurfacesAnAttachmentOnARoleOnlyAgenticUserTurnAsOnAnAgenticUserIdTurn()
+    {
+        TeamsAttachment attachment = RawContentAttachment(
+            new { downloadUrl = 42, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        GraphCredential roleOnly = FilesCredential.Select(null, null, _ => Task.FromResult<string?>("app-token"), (_, _) => Task.FromResult<string?>("agent-token"), "agenticUser");
+
+        Assert.Single(await new FilesAccessor(ActivityWith([attachment], "groupChat"), Log, Downloader, AgenticCredential).ListAsync());
+        Assert.Single(await new FilesAccessor(ActivityWith([attachment], "groupChat"), Log, Downloader, roleOnly).ListAsync());
     }
 
     [Fact]

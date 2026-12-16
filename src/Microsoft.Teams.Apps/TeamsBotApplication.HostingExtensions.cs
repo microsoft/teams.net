@@ -162,6 +162,14 @@ public static class TeamsBotApplicationHostingExtensions
         // own `tempauth` credential, so the request must not carry bot credentials.
         // Redirects are followed by FileRedirectHandler rather than the primary handler, which would drop the caller's Authorization even on a hop back to the same host.
         services.AddHttpClient<Files.FileDownloader>()
+            .ConfigureHttpClient(static client =>
+            {
+                // One registration per configuration section shares this client, so the product is added once.
+                if (!client.DefaultRequestHeaders.UserAgent.Any(static value => value.Product?.Name == "teams.net"))
+                {
+                    client.DefaultRequestHeaders.UserAgent.ParseAdd(Files.FileDownloader.UserAgent);
+                }
+            })
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
             .AddHttpMessageHandler(() => new Files.FileRedirectHandler());
 

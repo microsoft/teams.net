@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Text.Json;
 using Microsoft.Teams.Apps.Files;
 using Microsoft.Teams.Core.Schema;
 
@@ -11,6 +12,27 @@ namespace Microsoft.Teams.Apps;
 /// </summary>
 internal static class FilesCredential
 {
+    /// <summary>Whether the recipient is an agentic user's: it has an agentic user ID, or its role is <c>agenticUser</c>.</summary>
+    private static bool IsAgenticUser(AgenticIdentity? agenticIdentity, string? recipientRole)
+        => !string.IsNullOrEmpty(agenticIdentity?.AgenticUserId)
+            || string.Equals(recipientRole, "agenticUser", StringComparison.OrdinalIgnoreCase);
+
+    // `role` isn't a typed property, so it is read from the extension data: a JSON string from the wire, or a string set in code.
+    internal static string? ReadRole(ChannelAccount? recipient)
+    {
+        if (recipient?.Properties is null || !recipient.Properties.TryGetValue("role", out object? role))
+        {
+            return null;
+        }
+
+        return role switch
+        {
+            string value => value,
+            JsonElement { ValueKind: JsonValueKind.String } element => element.GetString(),
+            _ => null,
+        };
+    }
+
     /// <summary>
     /// Choose which identity reads a file's bytes, for the current inbound activity.
     /// <para>An Agentic User reads as itself, never the app token: an app-only token sees what the app may read tenant-wide, a different set from what was shared with the agent, so it would 403 on exactly the files the agent was given.</para>
@@ -21,20 +43,40 @@ internal static class FilesCredential
     /// <param name="graphBaseUrlRoot">Graph host root, carried on the credential so a new code path cannot wire the token through and forget its destination.</param>
     /// <param name="getAppGraphToken">Acquires a Graph token for the app, or <c>null</c> when the app has no credentials.</param>
     /// <param name="getAgenticGraphToken">Acquires a Graph token for an Agentic User, or <c>null</c> when the app has no credentials or the identity is not user-backed.</param>
+    /// <param name="recipientRole">The inbound activity's recipient <c>role</c>, or <c>null</c> when it has none.</param>
     internal static GraphCredential Select(
         AgenticIdentity? agenticIdentity,
         Uri? graphBaseUrlRoot,
         Func<CancellationToken, Task<string?>> getAppGraphToken,
-        Func<AgenticIdentity, CancellationToken, Task<string?>> getAgenticGraphToken)
+        Func<AgenticIdentity, CancellationToken, Task<string?>> getAgenticGraphToken,
+        string? recipientRole = null)
     {
         // Only the actor and how its token is fetched vary. Building the rest here means a new actor is one arm
         // rather than a third copy of the whole credential, and cannot silently omit the host root.
-        GraphCredential As(FileActor actor, Func<CancellationToken, Task<string?>> token)
-            => new(actor, token, graphBaseUrlRoot);
+        GraphCredential As(FileActor actor, Func<CancellationToken, Task<string?>> token, bool agenticAppInstance = false)
+            => new(actor, token, graphBaseUrlRoot) { AgenticAppInstance = agenticAppInstance };
+
+        if (IsAgenticUser(agenticIdentity, recipientRole))
+        {
+            if (agenticIdentity is not null && !string.IsNullOrEmpty(agenticIdentity.AgenticAppId) && !string.IsNullOrEmpty(agenticIdentity.AgenticUserId))
+            {
+                return As(FileActor.AgenticUser, ct => getAgenticGraphToken(agenticIdentity, ct));
+            }
+
+            // Still the agentic user's credential, so the read stays on the Graph route and fails there before any
+            // request. No credential at all would read the file as the bot.
+            string missing = string.Join(" or ", new[]
+            {
+                string.IsNullOrEmpty(agenticIdentity?.AgenticAppId) ? "agentic app ID" : null,
+                string.IsNullOrEmpty(agenticIdentity?.AgenticUserId) ? "agentic user ID" : null,
+            }.OfType<string>());
+            InvalidOperationException noToken = new($"agentic user recipient has no {missing}");
+            return As(FileActor.AgenticUser, _ => Task.FromException<string?>(noToken));
+        }
 
         if (agenticIdentity is not null)
         {
-            return As(FileActor.AgenticUser, ct => getAgenticGraphToken(agenticIdentity, ct));
+            return As(FileActor.AgenticUser, ct => getAgenticGraphToken(agenticIdentity, ct), agenticAppInstance: true);
         }
 
         // No tenant parameter is threaded through this function: the caller closes over whichever tenant it wants,
