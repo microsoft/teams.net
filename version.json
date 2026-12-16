@@ -1,9 +1,10 @@
 {
   "$schema": "https://raw.githubusercontent.com/dotnet/Nerdbank.GitVersioning/main/src/NerdBank.GitVersioning/version.schema.json",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "pathFilters": ["."],
   "publicReleaseRefSpec": [
-    "^refs/heads/releases/core$"
+    "^refs/heads/releases/core$",
+    "^refs/heads/releases/core-2\\.2$"
   ],
   "cloudBuild": {
     "buildNumber": {
