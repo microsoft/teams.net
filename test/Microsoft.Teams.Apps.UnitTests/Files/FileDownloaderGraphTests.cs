@@ -29,9 +29,12 @@ public class FileDownloaderGraphTests
 
         public List<(Uri? Url, string? Authorization)> Calls { get; } = [];
 
+        public List<string[]> Prefers { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls.Add((request.RequestUri, request.Headers.Authorization?.ToString()));
+            Prefers.Add(request.Headers.TryGetValues("Prefer", out IEnumerable<string>? prefer) ? [.. prefer] : []);
 
             (HttpStatusCode status, string? body) = _responses[Math.Min(_index++, _responses.Count - 1)];
             HttpResponseMessage response = new(status);
@@ -364,6 +367,50 @@ public class FileDownloaderGraphTests
         Assert.Contains($"/shares/{GraphShare.EncodeSharingUrl(ContentUrl.OriginalString)}/driveItem/content", url!.OriginalString, StringComparison.Ordinal);
         Assert.Contains("agent-token", authorization, StringComparison.Ordinal);
         Assert.Empty(sharePointScopes);
+    }
+
+    [Theory]
+    [InlineData("personal")]
+    [InlineData("groupChat")]
+    [InlineData("channel")]
+    public async Task AsksGraphToReturnTheBytesDirectly_InAPreferHeader(string scope)
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), scope: new ConversationType(scope));
+
+        Assert.Equal(["useGraphUrl"], Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnAnAppTurnsGraphRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, App(handler));
+
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnABotsDownloadUrlRead()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenAsync(DownloaderFor(handler), DownloadUrl, ContentUrl, null);
+
+        Assert.Equal(DownloadUrl, Assert.Single(handler.Calls).Url);
+        Assert.Empty(Assert.Single(handler.Prefers));
+    }
+
+    [Fact]
+    public async Task SendsNoPreferHeader_OnAnObsoleteOverloadsGraphRead_ForAnAgenticUser()
+    {
+        RecordingHandler handler = new((HttpStatusCode.OK, null));
+
+        await using OpenedFileStream opened = await OpenPublicAsync(DownloaderFor(handler), null, ContentUrl, Agentic(handler), ConversationType.GroupChat);
+
+        Assert.Empty(Assert.Single(handler.Prefers));
     }
 
     /// <summary>
