@@ -287,7 +287,9 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for a file from <c>context.Files</c>.
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
-    /// On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and otherwise by its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and otherwise by its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>.
+    /// Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the access the link grants (which can include edit), until the file's owner removes it.
+    /// On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
     /// <param name="downloadUrl">Short-lived download URL (personal scope). On an agentic user's turn, the file's sharing link when it is one.</param>

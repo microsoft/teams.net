@@ -14,7 +14,9 @@ namespace Microsoft.Teams.Apps.Files;
 /// <list type="bullet">
 /// <item><description>Uploaded files arrive with <c>ContentType</c> set to <c>file.download.info</c> and file metadata rather than the attachment's bytes themselves.
 /// The metadata names where the bytes live: a <c>downloadUrl</c>, a <c>contentUrl</c> that locates the item so Graph can resolve it, or both.
-/// On an agentic user's turn a file is read through Graph, by the sharing link in its <c>downloadUrl</c> when there is one and otherwise by its <c>contentUrl</c>. On any other turn it is read from its <c>downloadUrl</c>, which is required.
+/// On an agentic user's turn a file is read through Graph, by the sharing link in its <c>downloadUrl</c> when there is one and otherwise by its <c>contentUrl</c>.
+/// Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the access the link grants (which can include edit), until the file's owner removes it.
+/// On any other turn it is read from its <c>downloadUrl</c>, which is required.
 /// What matters is how the content arrived, not its MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.</description></item>
 /// <item><description>Images pasted inline into the message are included, with <see cref="IncomingFile.AttachmentStyle"/> set to <see cref="AttachmentStyle.InlineImage"/>.
 /// An inline image not hosted on the activity's service URL is skipped with a warning.
