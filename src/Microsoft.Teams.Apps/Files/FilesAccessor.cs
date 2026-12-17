@@ -14,7 +14,9 @@ namespace Microsoft.Teams.Apps.Files;
 /// <list type="bullet">
 /// <item><description>Uploaded files arrive with <c>ContentType</c> set to <c>file.download.info</c> and file metadata rather than the attachment's bytes themselves.
 /// The metadata names where the bytes live: a <c>downloadUrl</c>, a <c>contentUrl</c> that locates the item so Graph can resolve it, or both.
-/// On an agentic user's turn a file is read through Graph via its <c>contentUrl</c>. On any other turn it is read from its <c>downloadUrl</c>, which is required.
+/// On an agentic user's turn a file is read through Graph, by the sharing link in its <c>downloadUrl</c> when there is one and otherwise by its <c>contentUrl</c>.
+/// Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the access the link grants (which can include edit), until the file's owner removes it.
+/// On any other turn it is read from its <c>downloadUrl</c>, which is required.
 /// What matters is how the content arrived, not its MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.</description></item>
 /// <item><description>Images pasted inline into the message are included, with <see cref="IncomingFile.AttachmentStyle"/> set to <see cref="AttachmentStyle.InlineImage"/>.
 /// An inline image not hosted on the activity's service URL is skipped with a warning.
@@ -233,7 +235,7 @@ public sealed class FilesAccessor
         Uri? contentUrl = attachment.ContentUrl;
         string? name = attachment.Name;
 
-        // An agentic user's turn reads files through Graph via their `contentUrl`, so a file is listed only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope.
+        // An agentic user's turn reads files through Graph, and needs their `contentUrl`, so a file is listed only where `FileDownloader.IsGraphRouteOpen` allows: the dispatcher applies the same check, so a handle surfaced here cannot then fail at `DownloadAsync()` on scope.
         // Content that failed to parse is skipped: it is a broken attachment, and resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
         // Any other turn reads a file from its `downloadUrl`, so a file without one is skipped. That branch keeps its existing scope behavior.
         bool agenticUserTurn = _credential?.Actor == FileActor.AgenticUser;
@@ -302,7 +304,7 @@ public sealed class FilesAccessor
     }
 
     /// <summary>
-    /// Deserialize a <see cref="FileDownloadInfo"/>, ignoring any property the wire sent with a non-string value.
+    /// Deserialize a <see cref="FileDownloadInfo"/>, ignoring any property the wire sent with a non-string value, and a <c>downloadUrl</c> that isn't a URI.
     /// <para>Every field on this payload is a string, so a wrong-typed one is malformed data rather than a shape to honour. Deserializing the object whole would throw on it and discard the rest, and <c>UniqueId</c> and <c>FileType</c> are metadata: losing a usable <c>DownloadUrl</c> alongside one of them would leave a bot's file with nothing to read it from. Filtering rather than reading each property by hand keeps the model's own attribute mapping.</para>
     /// </summary>
     private static FileDownloadInfo? DeserializeDroppingWrongTypedFields(JsonElement element)
@@ -316,6 +318,14 @@ public sealed class FilesAccessor
 
         foreach (JsonProperty property in element.EnumerateObject())
         {
+            // A downloadUrl the Uri type can't hold would fail the whole payload, so it's dropped and the file is read without it.
+            if (property.Name == "downloadUrl"
+                && property.Value.ValueKind == JsonValueKind.String
+                && !Uri.TryCreate(property.Value.GetString(), UriKind.RelativeOrAbsolute, out _))
+            {
+                continue;
+            }
+
             if (property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null)
             {
                 narrowed[property.Name] = property.Value;

@@ -37,7 +37,10 @@ public sealed class OpenedFileStream : Stream
         _response = response;
     }
 
-    /// <summary>The URL the bytes were actually fetched from.</summary>
+    /// <summary>
+    /// The URL the bytes were fetched from.
+    /// <para>On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced by <c>u!redacted</c>.</para>
+    /// </summary>
     public Uri SourceUrl { get; }
 
     /// <summary>MIME type resolved from the response, falling back to the incoming file's.</summary>
@@ -124,7 +127,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     // Shared by apps built outside DI, where there is no factory to ask. Static so it is created once and never
     // disposed, which is the supported lifetime for a long-lived HttpClient.
     // Built the same way as the DI typed client, so a same-host redirect keeps its Authorization here too.
-    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } });
+    private static readonly HttpClient SharedClient = new(new FileRedirectHandler { InnerHandler = new HttpClientHandler { AllowAutoRedirect = false } })
+    {
+        DefaultRequestHeaders = { { "User-Agent", Core.Http.BotHttpClient.UserAgent } },
+    };
 
     /// <summary>How much of an error body to keep.</summary>
     private const int ErrorBodyLimit = 2048;
@@ -134,6 +140,15 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
     /// <summary>A JSON content type, including <c>+json</c> types and SharePoint's <c>;odata=</c> parameters. The same pattern as the TypeScript and Python SDKs.</summary>
     private static readonly Regex JsonContentType = new(@"[/+]json\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>How long a redaction pattern may run on Graph's text.</summary>
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
+    /// <summary>The shape a service error code takes.</summary>
+    private static readonly Regex ServiceErrorCodeShape = new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant, RegexTimeout);
+
+    /// <summary>An encoded sharing link, as Graph's <c>/shares</c> path takes it.</summary>
+    private static readonly Regex EncodedSharingLink = new("u![A-Za-z0-9_-]+", RegexOptions.CultureInvariant, RegexTimeout);
 
     /// <summary>The query parameter that makes a download URL pre-authorized.</summary>
     private const string PreAuthorizedParameter = "tempauth";
@@ -153,6 +168,15 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     private readonly ILogger _logger = logger ?? NullLogger<FileDownloader>.Instance;
 
     /// <summary>
+    /// The <c>Prefer</c> value sent on every Graph read on an agentic user's turn.
+    /// <para><c>redeemSharingLink</c> asks Graph to redeem a sharing link for the agentic user.</para>
+    /// <para><c>useGraphUrl</c> asks Graph to keep the download on a Graph address rather than redirecting to SharePoint, where the tenant supports it.</para>
+    /// <para>Redeeming adds the agentic user to the file's access list.</para>
+    /// <para>Graph ignores either value where it does not apply.</para>
+    /// </summary>
+    private const string AgenticUserGraphPrefer = "redeemSharingLink, useGraphUrl";
+
+    /// <summary>
     /// A downloader backed by a process-wide <see cref="HttpClient"/>, for apps constructed directly rather than through the hosting extensions.
     /// Prefer the DI-registered typed client.
     /// </summary>
@@ -170,6 +194,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         => scope == ConversationType.Personal || scope == ConversationType.GroupChat || scope == ConversationType.Channel;
 
     /// <summary>Open a byte stream for an inbound file through its pre-authorized download URL. Only <c>personal</c> opens this way, and every other scope throws <see cref="FileScopeNotSupportedException"/>: the Graph route that serves an agentic user's <c>groupChat</c> and <c>channel</c> files needs the <c>contentUrl</c> and credential that only the full overload takes. A download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token.
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para></summary>
     [Obsolete(ObsoleteOpenFileStreamMessage, DiagnosticId = ObsoleteOpenFileStreamDiagnosticId)]
     public Task<OpenedFileStream> OpenFileStreamAsync(
@@ -183,6 +208,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for an inbound file, resolving it through Microsoft Graph when the pre-authorized download URL is absent.
     /// <para><c>personal</c> takes either route. In <c>groupChat</c> and <c>channel</c>, a file is read only through Graph, and only on an agentic user's turn, with that agentic user's credential. A <c>personal</c> download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para>
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
@@ -208,6 +234,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
     /// Every other file opens as the overload without <paramref name="attachmentStyle"/> describes.
     /// A <c>personal</c> download URL that isn't pre-authorized throws <see cref="FileSharePointTokenException"/>, because this overload sends no SharePoint token.</para>
+    /// <para>This overload doesn't read an agentic user's sharing link.</para>
     /// <para>Obsolete: use <see cref="IncomingFile.DownloadAsync"/> from <c>context.Files</c>. This overload will become internal in a later release.</para>
     /// </summary>
     /// <param name="scope">Conversation scope; the dispatcher is keyed on this.</param>
@@ -242,7 +269,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         {
             if (downloadUrl is null && contentUrl is not null)
             {
-                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+                return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, route: null, span: null, cancellationToken);
             }
 
             return OpenPersonalFileStreamAsync(downloadUrl, contentType, priorFetchSucceeded, NoSharePointCredential, tenantId: null, teamsTurn: true, cancellationToken);
@@ -251,7 +278,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         // A `downloadUrl` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never substituted for a URL the platform supplied.
         if (downloadUrl is null && contentUrl is not null && credential?.Actor == FileActor.AgenticUser && IsGraphRouteOpen(scope))
         {
-            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+            return OpenGraphFileStreamAsync(contentUrl, contentType, credential, prefer: null, route: null, span: null, cancellationToken);
         }
 
         throw new FileScopeNotSupportedException(scope);
@@ -260,18 +287,20 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <summary>
     /// Open a byte stream for a file from <c>context.Files</c>.
     /// <para>An <c>inlineImage</c> is read from <c>contentUrl</c> with the Bot API credential, in any scope.
-    /// On an agentic user's turn, a file is read as that user through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>. On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
+    /// On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and otherwise by its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>.
+    /// Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the access the link grants (which can include edit), until the file's owner removes it.
+    /// On any other turn, a <c>personal</c> file is read from its <c>downloadUrl</c>, with the app-only SharePoint token from <paramref name="sharePointCredential"/>, acquired in <paramref name="tenantId"/>: the bot's own, or on an agentic app instance's turn the agentic app instance's own. Everything else throws <see cref="FileScopeNotSupportedException"/>.</para>
     /// </summary>
     /// <param name="scope">Conversation scope the file arrived in.</param>
-    /// <param name="downloadUrl">Short-lived download URL (personal scope). Not used on an agentic user's turn.</param>
-    /// <param name="contentUrl">Browsable URL to the item, used to read it through Graph on an agentic user's turn. For an inline image, it is the image's Bot API location instead.</param>
+    /// <param name="downloadUrl">Short-lived download URL (personal scope). On an agentic user's turn, the file's sharing link when it is one.</param>
+    /// <param name="contentUrl">Browsable URL to the item. Required on an agentic user's turn: read through Graph when there's no sharing link, and after a link read that fails with 400, 403 or 404. For an inline image, it is the image's Bot API location instead.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="priorFetchSucceeded">Whether an earlier fetch through the same handle already succeeded.</param>
     /// <param name="credential">The agentic user's Graph credential on an agentic user's turn, otherwise <c>null</c>.</param>
     /// <param name="attachmentStyle">How the file was attached; see <see cref="AttachmentStyle"/>. Defaults to <c>file</c>.</param>
     /// <param name="botApiCredential">Credential used for inline images. Absent means inline images cannot be downloaded.</param>
     /// <param name="sharePointCredential">Credential for a personal file's download URL: the bot's on a bot turn, or the agentic app instance's own on an agentic app instance's turn. An agentic user's turn, or a recipient with an agentic ID but no agentic app ID, has none, and the bot's token is never sent in place of an agentic app instance's: only a pre-authorized download URL is fetched, without a token, and any other URL fails without a request.</param>
-    /// <param name="tenantId">The tenant to acquire the SharePoint token for the download URL in, from the attachment. When absent, the credential's conversation tenant is used.</param>
+    /// <param name="tenantId">The tenant to acquire the SharePoint token for the download URL in, from the attachment. When absent, the credential's conversation tenant is used. On an agentic user's turn, a card that names a tenant is a bot's file card, so its <paramref name="downloadUrl"/> is not read as a sharing link.</param>
     /// <param name="teamsTurn">Whether the turn is from Teams. When <c>false</c>, says why there's no SharePoint credential.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     internal Task<OpenedFileStream> OpenIncomingFileStreamAsync(
@@ -301,7 +330,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
                 throw new FileScopeNotSupportedException(scope);
             }
 
-            return OpenAgenticFileStreamAsync(contentUrl, contentType, credential, cancellationToken);
+            return OpenAgenticFileStreamAsync(contentUrl, SharingLinkOf(downloadUrl, tenantId), contentType, credential, cancellationToken);
         }
 
         if (scope == ConversationType.Personal)
@@ -313,12 +342,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     }
 
     /// <summary>
-    /// Read a file on an agentic user's turn, through Graph via its <c>contentUrl</c>, as the agentic user.
+    /// Read a file on an agentic user's turn, through Graph by its sharing link or its <c>contentUrl</c>, as the agentic user.
     /// <para>No SharePoint token is requested or sent here.</para>
     /// <para>A file with no <c>contentUrl</c> throws <see cref="InvalidOperationException"/>.</para>
     /// </summary>
     private async Task<OpenedFileStream> OpenAgenticFileStreamAsync(
         Uri? contentUrl,
+        Uri? sharingLink,
         string? contentType,
         GraphCredential credential,
         CancellationToken cancellationToken)
@@ -328,7 +358,101 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new InvalidOperationException("cannot download file: no content URL is available");
         }
 
-        return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, cancellationToken).ConfigureAwait(false);
+        using Activity? span = AppsTelemetry.Source.StartActivity(AppsTelemetry.Spans.FilesDownload, ActivityKind.Internal);
+        string route = sharingLink is not null ? AppsTelemetry.FilesDownloadRoutes.Link : AppsTelemetry.FilesDownloadRoutes.ContentUrl;
+        span?.SetTag(AppsTelemetry.Tags.FilesDownloadRoute, route);
+
+        try
+        {
+            return sharingLink is null
+                ? await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, route, span, cancellationToken).ConfigureAwait(false)
+                : await ReadLinkFallingBackToContentUrlAsync(sharingLink, contentUrl, contentType, credential, span, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // No description and no exception event: the message can carry the service's own text.
+            span?.SetStatus(ActivityStatusCode.Error);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Read a file by its sharing link, and when the link read gets a <c>400</c>, <c>403</c> or <c>404</c>, by its <c>contentUrl</c> once.
+    /// <para>When both reads fail with a status, the <c>contentUrl</c> read's error is thrown, with the link read's error as its <see cref="Exception.InnerException"/>.</para>
+    /// </summary>
+    private async Task<OpenedFileStream> ReadLinkFallingBackToContentUrlAsync(
+        Uri sharingLink,
+        Uri contentUrl,
+        string? contentType,
+        GraphCredential credential,
+        Activity? span,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OpenGraphFileStreamAsync(sharingLink, contentType, credential, AgenticUserGraphPrefer, AppsTelemetry.FilesDownloadRoutes.Link, span, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception linkError) when (IsFallbackStatus(linkError, out int linkStatus, out string? linkCode))
+        {
+            string answer = string.IsNullOrEmpty(linkCode) ? $"status {linkStatus}" : $"status {linkStatus}, code {linkCode}";
+            _logger.LogWarning("files: the file's sharing link couldn't be read ({Answer}), so the SDK is reading its contentUrl on the developer's behalf", answer);
+
+            // The span records the read that produced the result, plus the link read's status.
+            span?.SetTag(AppsTelemetry.Tags.HttpResponseStatusCode, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorReason, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorCode, null);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadRoute, AppsTelemetry.FilesDownloadRoutes.Fallback);
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadLinkStatus, linkStatus);
+
+            string suffix = $" The file's sharing link was also tried and failed ({answer}); see InnerException.";
+
+            try
+            {
+                return await OpenGraphFileStreamAsync(contentUrl, contentType, credential, AgenticUserGraphPrefer, AppsTelemetry.FilesDownloadRoutes.Fallback, span, cancellationToken).ConfigureAwait(false);
+            }
+            catch (FileAccessException contentUrlError)
+            {
+                throw new FileAccessException(contentUrlError, SentenceBreak(contentUrlError.Message) + suffix, linkError);
+            }
+            catch (FileDownloadException contentUrlError)
+            {
+                throw new FileDownloadException(contentUrlError, SentenceBreak(contentUrlError.Message) + suffix, linkError);
+            }
+        }
+    }
+
+    /// <summary>A period when <paramref name="message"/> doesn't already end with one, so a suffix starts a new sentence.</summary>
+    private static string SentenceBreak(string message) => message.EndsWith('.') ? string.Empty : ".";
+
+    /// <summary>Whether a failed link read is one the <c>contentUrl</c> read is tried after: a <c>403</c>, or a <c>400</c> or <c>404</c>.</summary>
+    private static bool IsFallbackStatus(Exception error, out int status, out string? errorCode)
+    {
+        (status, errorCode) = error switch
+        {
+            FileAccessException { Status: 403 } access => (access.Status, access.ErrorCode),
+            FileDownloadException { Status: 400 or 404 } download => (download.Status, download.ErrorCode),
+            _ => (0, null),
+        };
+
+        return status != 0;
+    }
+
+    private static readonly char[] AsciiWhitespace = [' ', '\t', '\n', '\v', '\f', '\r'];
+
+    /// <summary>
+    /// The sharing link an agentic user's file is read by: the card's trimmed <paramref name="downloadUrl"/>, when it starts with <c>https://</c> in any letter case.
+    /// A bot's file card has none: one that names a tenant, or whose <paramref name="downloadUrl"/> has a <c>tempauth</c> parameter.
+    /// Its file is read by <see cref="IncomingFile.ContentUrl"/>.
+    /// </summary>
+    internal static Uri? SharingLinkOf(Uri? downloadUrl, string? tenantId)
+    {
+        if (!string.IsNullOrEmpty(tenantId?.Trim(AsciiWhitespace)))
+        {
+            return null;
+        }
+
+        string link = downloadUrl?.OriginalString.Trim(AsciiWhitespace) ?? string.Empty;
+        return link.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(link, UriKind.Absolute, out Uri? uri) && !IsPreAuthorizedUrl(uri) ? uri : null;
     }
 
     private async Task<OpenedFileStream> OpenPersonalFileStreamAsync(
@@ -553,13 +677,21 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     /// <param name="sharingUrl">Browsable URL to the item, used as the Graph sharing locator.</param>
     /// <param name="contentType">MIME type reported by the incoming file, used as a fallback when the response omits one.</param>
     /// <param name="credential">Credential used for the Graph fetch.</param>
+    /// <param name="prefer">The <c>Prefer</c> value to send, or <c>null</c> to send none.</param>
+    /// <param name="route">The <see cref="AppsTelemetry.Tags.FilesDownloadRoute"/> value recorded for the request, or <c>null</c> to record nothing. On the link route, <paramref name="sharingUrl"/> is the file's sharing link, whose encoded form is replaced by <c>u!redacted</c> in the returned stream's source URL.</param>
+    /// <param name="span">The download's span, which gets the request's tags.</param>
     /// <param name="cancellationToken">A token to cancel opening the stream.</param>
     private async Task<OpenedFileStream> OpenGraphFileStreamAsync(
         Uri sharingUrl,
         string? contentType,
         GraphCredential? credential,
+        string? prefer,
+        string? route,
+        Activity? span,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         FileActor? actor = credential?.Actor;
         (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, cancellationToken).ConfigureAwait(false);
 
@@ -568,10 +700,21 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
             throw new FileCredentialException(actor, tokenFailure, $"cannot fetch file bytes through Graph: unexpected activity: {tokenFailure}");
         }
 
+        // The permissions guidance below is for a token without file permissions, not for a token that couldn't be acquired.
+        if (tokenFailure is not null && actor == FileActor.AgenticUser)
+        {
+            throw new FileCredentialException(
+                actor,
+                tokenFailure,
+                tokenFailure.Length == 0
+                    ? "cannot fetch file bytes through Graph: the agentic user's token could not be acquired"
+                    : $"cannot fetch file bytes through Graph: the agentic user's token could not be acquired ({tokenFailure})");
+        }
+
         // Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
         if (token is null || CarriesNoGraphPermissions(token))
         {
-            // An acquisition that threw is not the same as an identity with no permissions, and the guidance for one is wrong for the other, so the cause is carried rather than dropped.
+            // An app credential, reachable only through the obsolete public overloads, gets here when its acquisition threw too, so the cause is carried with the guidance.
             throw new FileCredentialException(actor, tokenFailure);
         }
 
@@ -581,33 +724,71 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         using HttpRequestMessage request = new(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-        HttpResponseMessage response = await _httpClient
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        if (prefer is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Prefer", prefer);
+        }
 
-        EnsureFinalHopIsHttps(response);
+        // Acquiring the token can take a network round trip, so a caller that gave up meanwhile is not sent the request.
+        cancellationToken.ThrowIfCancellationRequested();
+
+        HttpResponseMessage response;
 
         try
         {
-            int status = (int)response.StatusCode;
+            response = await _httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (route is not null)
+        {
+            // No response, so the counter says whether the caller gave up or the request failed on the way.
+            string networkReason = ex is OperationCanceledException && cancellationToken.IsCancellationRequested
+                ? AppsTelemetry.FilesDownloadErrorReasons.Cancelled
+                : AppsTelemetry.FilesDownloadErrorReasons.Network;
+            RecordGraphRequest(route, span, status: null, networkReason, errorCode: null);
+            throw;
+        }
+
+        int status = (int)response.StatusCode;
+        string? errorReason = null;
+        string? recordedErrorCode = null;
+
+        try
+        {
+            // A redirect that left https was still sent, so it's counted too.
+            EnsureFinalHopIsHttps(response);
 
             if (status is 401 or 403)
             {
                 // The status is carried rather than collapsed: a 401 means the token itself was rejected and a 403 means the identity lacks the grant, and those have different remedies.
                 // Within a 403, an unconsented scope and a file never shared are still indistinguishable, so the service's own text is carried too.
-                throw new FileAccessException(
-                    status,
-                    actor,
-                    await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false));
+                string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                string? details = ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri);
+                string? errorCode = GraphErrorCodeOf(body);
+                errorReason = AppsTelemetry.FilesDownloadErrorReasons.Refused;
+                recordedErrorCode = errorCode;
+
+                // Graph redirected the read, and the host it redirected to refused it.
+                if (status == 401 && actor == FileActor.AgenticUser && AnsweredByAnotherHost(url, response.RequestMessage?.RequestUri))
+                {
+                    throw FileAccessException.RedirectRefused(details, errorCode);
+                }
+
+                throw new FileAccessException(status, actor, details, errorCode);
             }
 
             if (!response.IsSuccessStatusCode)
             {
-                // Carry Graph's own text and name the identity, as the 401/403 arm does.
-                // An unexpected status here is often diagnosable only from the service message, so dropping it leaves a bare status code.
-                string? details = await ReadServiceErrorAsync(response, cancellationToken).ConfigureAwait(false);
-                string message = $"failed to download file through Graph as '{actor}': {status} {response.ReasonPhrase}".Trim();
-                throw new HttpRequestException(string.IsNullOrEmpty(details) ? message : $"{message} ({details})");
+                // An unexpected status here is often diagnosable only from the service message, so Graph's own text is carried as the 401/403 arm does.
+                string? body = await ReadErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                string? retryAfter = RetryAfterOf(response);
+                FileDownloadReason reason = DownloadReasonOf(status, retryAfter);
+                errorReason = ErrorReasonTag(reason);
+                recordedErrorCode = GraphErrorCodeOf(body);
+                throw new FileDownloadException(reason, status, recordedErrorCode, retryAfter, ServiceTextOf(body, sharingUrl, response.RequestMessage?.RequestUri));
             }
 
             string resolvedContentType = response.Content.Headers.ContentType?.ToString()
@@ -616,14 +797,99 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
             Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
 
-            return new OpenedFileStream(stream, url, resolvedContentType, response);
+            Uri sourceUrl = route == AppsTelemetry.FilesDownloadRoutes.Link
+                ? new Uri(url.OriginalString.Replace(GraphShare.EncodeSharingUrl(sharingUrl.OriginalString), "u!redacted", StringComparison.Ordinal))
+                : url;
+
+            return new OpenedFileStream(stream, sourceUrl, resolvedContentType, response);
         }
         catch
         {
             response.Dispose();
             throw;
         }
+        finally
+        {
+            if (route is not null)
+            {
+                RecordGraphRequest(route, span, status, errorReason, recordedErrorCode);
+            }
+        }
     }
+
+    /// <summary>
+    /// Count one Graph request on an agentic user's turn, and put its tags on the download's span.
+    /// <para>The service's error code goes on the span only, because the counter's tags have to stay low-cardinality. Never the URL or a message.</para>
+    /// </summary>
+    private static void RecordGraphRequest(string route, Activity? span, int? status, string? errorReason, string? errorCode)
+    {
+        TagList tags = new() { { AppsTelemetry.Tags.FilesDownloadRoute, route } };
+
+        if (status is not null)
+        {
+            tags.Add(AppsTelemetry.Tags.HttpResponseStatusCode, status);
+        }
+
+        if (errorReason is not null)
+        {
+            tags.Add(AppsTelemetry.Tags.FilesDownloadErrorReason, errorReason);
+        }
+
+        foreach (KeyValuePair<string, object?> tag in tags)
+        {
+            span?.SetTag(tag.Key, tag.Value);
+        }
+
+        if (errorCode is not null)
+        {
+            span?.SetTag(AppsTelemetry.Tags.FilesDownloadErrorCode, errorCode);
+        }
+
+        AppsTelemetry.FilesDownloadRequests.Add(1, tags);
+    }
+
+    /// <summary>
+    /// The service's text from an error body.
+    /// Any address on the host of <paramref name="link"/>, the URL the read encoded, or of <paramref name="answeredBy"/>, the URL that answered after any redirect, and any encoded sharing link are replaced by <c>redacted</c>.
+    /// </summary>
+    private static string? ServiceTextOf(string? body, Uri link, Uri? answeredBy)
+    {
+        string? text = ExtractServiceError(body);
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        try
+        {
+            string redacted = EncodedSharingLink.Replace(text, "redacted");
+
+            foreach (Uri url in answeredBy is null ? [link] : new[] { link, answeredBy })
+            {
+                if (!url.IsAbsoluteUri)
+                {
+                    continue;
+                }
+
+                // The host as a browser's URL parser gives it: lowercase, an international name in punycode, an IPv6 address in brackets.
+                string host = url.HostNameType == UriHostNameType.IPv6 ? url.Host : url.IdnHost;
+
+                // A slash may arrive JSON-escaped when the body was too long to parse.
+                redacted = Regex.Replace(redacted, @"https?:\\?/\\?/" + Regex.Escape(host) + @"[^\s""<>]*", "redacted", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+            }
+
+            return redacted;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Text that couldn't be redacted in time is left out, so the error keeps its type and never carries the link.
+            return null;
+        }
+    }
+
+    /// <summary>Whether a response came from a different host or port than the one requested. An unknown final URL counts as the same host.</summary>
+    private static bool AnsweredByAnotherHost(Uri requested, Uri? answered)
+        => answered is not null && !string.Equals(answered.Authority, requested.Authority, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether <paramref name="url"/> is under <paramref name="serviceUrl"/>: both https, the same origin, and a path starting with the service URL's path.
@@ -758,8 +1024,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     }
 
     /// <summary>
-    /// Resolve a Graph token without throwing.
-    /// <para>On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an unrelated exception.</para>
+    /// Resolve a Graph token, returning an acquisition failure rather than throwing it, so the caller can choose the error to raise.
+    /// <para>A caller's cancel is thrown as is.</para>
     /// </summary>
     private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, CancellationToken cancellationToken)
     {
@@ -770,7 +1036,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         try
         {
-            string? token = await credential.GetTokenAsync(cancellationToken).ConfigureAwait(false);
+            // A caller who gives up stops the wait even when the credential ignores the token, as on the bot path.
+            string? token = await credential.GetTokenAsync(cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             return (string.IsNullOrEmpty(token) ? null : token, null, false);
         }
         catch (OperationCanceledException)
@@ -952,7 +1219,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
     }
 
-    /// <summary>Why a request whose status isn't a success failed, for any status other than a <c>401</c> or <c>403</c> on a download URL.</summary>
+    /// <summary>Why a request whose status isn't a success failed, for any status other than a <c>401</c> or <c>403</c> on a download URL or a Graph read.</summary>
     private static FileDownloadReason DownloadReasonOf(int status, string? retryAfter)
     {
         if (status == 404)
@@ -1121,6 +1388,13 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
 
         return Truncate(raw);
+    }
+
+    /// <summary>The <c>error.code</c> of a Graph read's error body, kept only when it's shaped like a code, so the exception, its message, the span and the fallback warning never carry service text through it.</summary>
+    private static string? GraphErrorCodeOf(string? body)
+    {
+        string? code = ExtractServiceErrorCode(body);
+        return code is not null && ServiceErrorCodeShape.IsMatch(code) ? code : null;
     }
 
     /// <summary>The <c>error.code</c> from a JSON error envelope, or <c>null</c> when the body is not one.</summary>

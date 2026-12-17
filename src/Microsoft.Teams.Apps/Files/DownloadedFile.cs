@@ -41,7 +41,10 @@ public sealed class DownloadedFile
     /// </summary>
     public string Filename { get; }
 
-    /// <summary>The URL the bytes were actually fetched from.</summary>
+    /// <summary>
+    /// The URL the bytes were fetched from.
+    /// <para>On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced by <c>u!redacted</c>.</para>
+    /// </summary>
     public Uri SourceUrl { get; }
 
     /// <summary>Decode bytes as UTF-8 (or a provided encoding). No content-type check. Lossy: invalid bytes become the U+FFFD replacement character and never throw. For strict or binary-safe reads, use <see cref="Bytes"/>.</summary>

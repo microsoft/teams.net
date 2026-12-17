@@ -295,8 +295,9 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
 
     /// <summary>
     /// An agentic user's turn reads a file through Graph in every scope, without asking for the bot's SharePoint token.
-    /// <para>The <c>downloadUrl</c> is a live first-party 401 with the query parameter of a pre-authorized URL, so a bot turn would send it.
-    /// A request to it would fail the test with <see cref="FileAccessException"/> rather than return the item's bytes.</para>
+    /// <para>The card carries the tenant from <c>AzureAd__TenantId</c>, as a bot's file card does, so its <c>downloadUrl</c> is left unread and the file is read through its <c>contentUrl</c>.
+    /// The test relies on <c>AzureAd__TenantId</c> being set.
+    /// The <c>downloadUrl</c> is a live first-party 401 with the query parameter of a pre-authorized URL, so a direct request to it would fail the test with <see cref="FileAccessException"/>.</para>
     /// </summary>
     [SkippableTheory(Timeout = 30000)]
     [InlineData("personal")]
@@ -342,6 +343,86 @@ public class FilesGraphIntegrationTests : IClassFixture<GraphFilesFixture>
         Assert.Empty(sharePointRequests);
 
         _output.WriteLine($"an agentic user's turn in {scope} read {bytes.Length} bytes through Graph");
+    }
+
+    /// <summary>
+    /// An agentic user's turn whose card carries a sharing link, with no tenant and no <c>tempauth</c>, reads the bytes through the link.
+    /// <para>The link is an organization-scoped view link to the seeded item. The returned address has the encoded link replaced by <c>u!redacted</c>, which only a link read produces.</para>
+    /// </summary>
+    [SkippableFact(Timeout = 30000)]
+    [Trait("Category", "Files")]
+    public async Task AgenticUserTurn_ReadsTheFileThroughItsSharingLink()
+    {
+        RequireResolvableItem();
+        (Uri? link, string? reason) = await _f.SharingLinkAsync();
+        Skip.If(link is null, reason ?? "no sharing link");
+
+        int acquisitions = 0;
+        await using OpenedFileStream stream = await Downloader.OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            link,
+            contentUrl: _f.ItemContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential: Credential(() => acquisitions++),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None);
+
+        byte[] bytes = await DrainAsync(stream);
+
+        Assert.Equal(_f.SeededBytes, bytes);
+        Assert.True(stream.SourceUrl.OriginalString.EndsWith("/v1.0/shares/u!redacted/driveItem/content", StringComparison.Ordinal), "sourceUrl isn't the redacted link address");
+        Assert.Equal(1, acquisitions);
+
+        _output.WriteLine($"an agentic user's turn read {bytes.Length} bytes through the file's sharing link");
+    }
+
+    /// <summary>
+    /// A sharing link Graph refuses falls back to the file's <c>contentUrl</c> and returns the bytes.
+    /// <para>The seeded item's link with its share id altered, so Graph can't resolve it. Two token requests and the <c>contentUrl</c>'s own address, not <c>u!redacted</c>, show that a link read was tried and the <c>contentUrl</c> read produced the bytes.</para>
+    /// </summary>
+    [SkippableFact(Timeout = 30000)]
+    [Trait("Category", "Files")]
+    public async Task AgenticUserTurn_FallsBackToTheContentUrl_WhenGraphRefusesTheSharingLink()
+    {
+        RequireResolvableItem();
+        (Uri? link, string? reason) = await _f.SharingLinkAsync();
+        Skip.If(link is null, reason ?? "no sharing link");
+
+        // The last path segment is the share id; a random one of the same length names no share.
+        UriBuilder refused = new(link!);
+        string path = refused.Path.TrimEnd('/');
+        int segment = path.LastIndexOf('/') + 1;
+        string randomId = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(path.Length - segment)).Replace('+', '-').Replace('/', '_')[..(path.Length - segment)];
+        refused.Path = path[..segment] + randomId;
+
+        int acquisitions = 0;
+        await using OpenedFileStream stream = await Downloader.OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            refused.Uri,
+            contentUrl: _f.ItemContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential: Credential(() => acquisitions++),
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None);
+
+        byte[] bytes = await DrainAsync(stream);
+
+        Assert.Equal(_f.SeededBytes, bytes);
+        Assert.Equal(2, acquisitions);
+        Assert.DoesNotContain("u!redacted", stream.SourceUrl.OriginalString, StringComparison.Ordinal);
+        Assert.Contains($"/v1.0/shares/{GraphFilesFixture.EncodeSharingUrl(_f.ItemContentUrl!.OriginalString)}/driveItem/content", stream.SourceUrl.OriginalString, StringComparison.Ordinal);
+
+        _output.WriteLine($"an agentic user's turn fell back to the contentUrl and read {bytes.Length} bytes");
     }
 
     /// <summary>

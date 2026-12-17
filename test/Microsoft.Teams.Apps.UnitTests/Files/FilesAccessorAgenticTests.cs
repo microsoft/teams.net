@@ -12,7 +12,7 @@ namespace Microsoft.Teams.Apps.UnitTests.Files;
 
 /// <summary>
 /// Which uploaded files are listed, and how they are read, on each kind of turn.
-/// On an agentic user's turn a file is read through Graph via its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>.
+/// On an agentic user's turn a file is read through Graph, by its sharing link when the card has one and otherwise by its <c>contentUrl</c>, in <c>personal</c>, <c>groupChat</c> and <c>channel</c>.
 /// On any other turn it is read from its <c>downloadUrl</c>, so a file without one is not listed.
 /// </summary>
 public class FilesAccessorAgenticTests
@@ -25,6 +25,7 @@ public class FilesAccessorAgenticTests
     private const string ContentUrl = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf";
 
     private const string DownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth";
+    private const string SharingLink = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12";
 
     private static readonly GraphCredential AppCredential = new(FileActor.App, _ => Task.FromResult<string?>("app-token"));
 
@@ -56,6 +57,7 @@ public class FilesAccessorAgenticTests
         };
 
     private static FileDownloadInfo WithDownloadUrl() => new() { DownloadUrl = new Uri(DownloadUrl), UniqueId = "odsp-unique-id", FileType = "pdf" };
+    private static FileDownloadInfo WithSharingLink() => new() { DownloadUrl = new Uri(SharingLink), UniqueId = "odsp-unique-id", FileType = "pdf" };
 
     private static MessageActivity ActivityWith(IList<TeamsAttachment> attachments, string conversationType = "personal", string? channelId = null)
     {
@@ -88,19 +90,139 @@ public class FilesAccessorAgenticTests
         Assert.Equal("pdf", file.Extension);
     }
 
+    private static string GraphRead(string sharingUrl) => $"https://graph.microsoft.com/v1.0/shares/{GraphShare.EncodeSharingUrl(sharingUrl)}/driveItem/content";
+
+    private const string RedactedLinkRead = "https://graph.microsoft.com/v1.0/shares/u!redacted/driveItem/content";
+
+    /// <summary>On an agentic user's turn, a card with a sharing link is read through it, and the source URL hides the encoded link.</summary>
     [Theory]
     [InlineData("personal")]
     [InlineData("groupChat")]
     [InlineData("channel")]
-    public async Task ReadsThroughGraph_NeverTheDownloadUrl_OnAnAgenticUserTurn(string scope)
+    public async Task ReadsTheSharingLink_AndRedactsItInTheSourceUrl_OnAnAgenticUserTurn(string scope)
     {
         RecordingHandler handler = new();
-        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithDownloadUrl())], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+        FilesAccessor accessor = new(ActivityWith([AgenticAttachment(content: WithSharingLink())], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
 
         IncomingFile file = Assert.Single(await accessor.ListAsync());
-        Assert.Equal("bytes", (await file.DownloadAsync()).Text());
+        DownloadedFile downloaded = await file.DownloadAsync();
 
-        Assert.Contains("/shares/", Assert.Single(handler.Calls)!.OriginalString, StringComparison.Ordinal);
+        Assert.Equal(GraphRead(SharingLink), Assert.Single(handler.Calls)!.OriginalString);
+        Assert.Equal(RedactedLinkRead, downloaded.SourceUrl.OriginalString);
+    }
+
+    /// <summary>
+    /// A card's <c>downloadUrl</c> is a sharing link only when, after trimming ASCII whitespace, it starts with <c>https://</c> in any letter case.
+    /// The link is encoded as trimmed. Anything else reads <c>contentUrl</c>, with its real address as the source URL.
+    /// </summary>
+    [Theory]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData(" https://contoso.sharepoint.com/:w:/s/abc ", "https://contoso.sharepoint.com/:w:/s/abc")]
+    [InlineData("\v\thttps://contoso.sharepoint.com/:w:/s/abc\r\n", "https://contoso.sharepoint.com/:w:/s/abc")]
+    [InlineData("HTTPS://contoso.sharepoint.com/:w:/s/abc", "HTTPS://contoso.sharepoint.com/:w:/s/abc")]
+    [InlineData("http://contoso.sharepoint.com/:w:/s/abc", null)]
+    [InlineData("/relative/abc", null)]
+    [InlineData("\u00a0https://contoso.sharepoint.com/:w:/s/abc", null)]
+    [InlineData("\fhttps://", null)]
+    public async Task DecidesTheSharingLink_FromTheRawDownloadUrl_OnAnAgenticUserTurn(string downloadUrl, string? link)
+    {
+        RecordingHandler handler = new();
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        DownloadedFile downloaded = await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal(GraphRead(link ?? ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+        Assert.Equal(link is null ? GraphRead(ContentUrl) : RedactedLinkRead, downloaded.SourceUrl.OriginalString);
+    }
+
+    /// <summary>
+    /// A card that names a tenant is a bot's file card, so it reads <c>contentUrl</c> with no link request.
+    /// The tenant is trimmed of ASCII whitespace only, so a no-break space still names one.
+    /// </summary>
+    [Theory]
+    [InlineData("file-tenant", false)]
+    [InlineData("file-tenant", false, "personal")]
+    [InlineData("file-tenant", false, "channel")]
+    [InlineData("\u00a0", false)]
+    [InlineData(" \t", true)]
+    [InlineData("", true)]
+    public async Task SkipsTheSharingLink_ForACardThatNamesATenant_OnAnAgenticUserTurn(string tenantId, bool readsTheLink, string scope = "groupChat")
+    {
+        RecordingHandler handler = new();
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = SharingLink, tenantId, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment], scope), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal(GraphRead(readsTheLink ? SharingLink : ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+    }
+
+    /// <summary>A card's raw <c>downloadUrl</c> is checked for <c>tempauth</c> after it's trimmed, so a padded bot URL still reads <c>contentUrl</c> with no link request.</summary>
+    [Fact]
+    public async Task SkipsTheSharingLink_ForAPaddedDownloadUrlThatCarriesTempauth_OnAnAgenticUserTurn()
+    {
+        RecordingHandler handler = new();
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = "\t https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?tempauth=not-a-real-tempauth ", uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal(GraphRead(ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+    }
+
+    /// <summary>
+    /// A bot's file card on an agentic user's turn that names no tenant and carries no <c>tempauth</c> has a <c>downloadUrl</c> Graph refuses as a sharing link, so the file is read through its <c>contentUrl</c> instead.
+    /// </summary>
+    [Fact]
+    public async Task FallsBackToTheContentUrl_ForABotsFileCardWithNoTenant_OnAnAgenticUserTurn()
+    {
+        string botDownloadUrl = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1";
+        List<Uri?> calls = [];
+        RefusingLinkHandler handler = new(GraphRead(botDownloadUrl), calls);
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl = botDownloadUrl, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        DownloadedFile downloaded = await Assert.Single(await accessor.ListAsync()).DownloadAsync();
+
+        Assert.Equal([GraphRead(botDownloadUrl), GraphRead(ContentUrl)], calls.Select(c => c!.OriginalString));
+        Assert.Equal(GraphRead(ContentUrl), downloaded.SourceUrl.OriginalString);
+    }
+
+    /// <summary>Answers the read at <paramref name="refused"/> with a 403, and every other read with bytes.</summary>
+    private sealed class RefusingLinkHandler(string refused, List<Uri?> calls) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            calls.Add(request.RequestUri);
+            return Task.FromResult(request.RequestUri!.OriginalString == refused
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"accessDenied","message":"Access denied."}}""") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes") });
+        }
+    }
+
+    /// <summary>
+    /// A <c>downloadUrl</c> that isn't a URI is dropped, so on an agentic user's turn the file is still listed, with its metadata, and read through <c>contentUrl</c>.
+    /// On a bot's turn the file has nothing to be read from, so it isn't listed.
+    /// </summary>
+    [Theory]
+    [InlineData("https://")]
+    [InlineData("HTTPS://")]
+    [InlineData("https://a b.com/x")]
+    public async Task ReadsContentUrl_ForADownloadUrlThatIsNotAUri_OnAnAgenticUserTurn(string downloadUrl)
+    {
+        RecordingHandler handler = new();
+        TeamsAttachment attachment = RawContentAttachment(new { downloadUrl, uniqueId = "odsp-unique-id", fileType = "pdf" });
+        FilesAccessor accessor = new(ActivityWith([attachment]), Log, new FileDownloader(new HttpClient(handler)), AgenticCredential);
+
+        IncomingFile file = Assert.Single(await accessor.ListAsync());
+        await file.DownloadAsync();
+
+        Assert.Equal("odsp-unique-id", file.UniqueId);
+        Assert.Equal("pdf", file.Extension);
+        Assert.Equal(GraphRead(ContentUrl), Assert.Single(handler.Calls)!.OriginalString);
+        Assert.Empty(await new FilesAccessor(ActivityWith([attachment]), Log, Downloader).ListAsync());
     }
 
     [Theory]

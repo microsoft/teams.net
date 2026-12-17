@@ -116,7 +116,8 @@ public class FileDownloaderTransportTests
     private static ServiceProvider BuildAppContainer(
         HttpMessageHandler handler,
         Action<HttpClientFactoryOptions>? extraConfig = null,
-        ILoggerProvider? logs = null)
+        ILoggerProvider? logs = null,
+        Action<IServiceCollection>? afterRegistration = null)
     {
         ServiceCollection services = new();
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
@@ -135,6 +136,7 @@ public class FileDownloaderTransportTests
             }
         });
         services.AddTeamsBotApplication();
+        afterRegistration?.Invoke(services);
 
         // The name AddHttpClient<FileDownloader>() registers its options under.
         services.Configure<HttpClientFactoryOptions>(nameof(FileDownloader), options =>
@@ -211,6 +213,41 @@ public class FileDownloaderTransportTests
         await AgenticFile(provider.GetRequiredService<FileDownloader>()).DownloadAsync();
 
         Assert.Equal("Bearer agent-token", handler.Last.Headers.Authorization?.ToString());
+    }
+
+    /// <summary>
+    /// Graph answers an agentic user's read with a 302 to the drive item on the same host. The registered client follows it, and both requests carry the agentic user's token, the <c>Prefer</c> header and the SDK's <c>User-Agent</c>.
+    /// </summary>
+    [Fact]
+    public async Task DiRegisteredDownloader_KeepsTheAgenticUsersHeaders_OnGraphsSameHostRedirect()
+    {
+        GraphRedirectHandler handler = new();
+        using ServiceProvider provider = BuildAppContainer(handler);
+
+        DownloadedFile downloaded = await AgenticFile(provider.GetRequiredService<FileDownloader>()).DownloadAsync();
+
+        Assert.Equal("bytes", Encoding.UTF8.GetString(downloaded.Bytes.ToArray()));
+        Assert.Equal(["/shares/", "/v1.0/drives/b!1/items/01/content"], handler.Requests.Select(r => r.RequestUri!.AbsolutePath.Contains("/shares/", StringComparison.Ordinal) ? "/shares/" : r.RequestUri.AbsolutePath));
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal("Bearer agent-token", request.Headers.Authorization?.ToString());
+            Assert.Equal("redeemSharingLink, useGraphUrl", string.Join(", ", request.Headers.GetValues("Prefer")));
+            Assert.Equal($"teams.net/{TeamsBotApplication.Version}", request.Headers.UserAgent.ToString());
+        });
+    }
+
+    /// <summary>Answers the <c>/shares</c> read with a 302 to the drive item on the same host, and the drive item with bytes.</summary>
+    private sealed class GraphRedirectHandler : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return Task.FromResult(request.RequestUri!.AbsolutePath.Contains("/shares/", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri($"https://{request.RequestUri.Host}/v1.0/drives/b!1/items/01/content") }, RequestMessage = request }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes"), RequestMessage = request });
+        }
     }
 
     /// <summary>
@@ -392,6 +429,116 @@ public class FileDownloaderTransportTests
         }
     }
 
+    /// <summary>The downloader's client sends the SDK's <c>User-Agent</c> once, on the first request and on a redirect hop, however many configuration sections register the app.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task DiRegisteredClient_SendsTheSdksUserAgent_AcrossARedirect(int registrations)
+    {
+        using LoopbackServer origin = new();
+        Task serving = origin.ServeAsync(() => LoopbackServer.Redirect($"http://127.0.0.1:{origin.Port}/next"), LoopbackServer.Ok);
+
+        ServiceCollection services = new();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureAd:ClientId"] = "files-transport-client-id",
+                ["AzureAd:TenantId"] = "files-transport-tenant-id",
+                ["SecondBot:ClientId"] = "files-transport-second-client-id",
+                ["SecondBot:TenantId"] = "files-transport-tenant-id",
+            })
+            .Build());
+        services.AddLogging();
+        services.AddTeamsBotApplication();
+        if (registrations == 2)
+        {
+            services.AddTeamsBotApplication("SecondBot");
+        }
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+        HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
+
+        using HttpResponseMessage response = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, new Uri($"http://127.0.0.1:{origin.Port}/start"))).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(2, origin.RequestHeaders.Count);
+        Assert.All(origin.RequestHeaders, headers => Assert.Contains($"User-Agent: teams.net/{TeamsBotApplication.Version}", headers.Split(Environment.NewLine)));
+    }
+
+    /// <summary>An app built outside DI sends the SDK's <c>User-Agent</c> on its file reads too.</summary>
+    [Fact]
+    public async Task SharedClient_SendsTheSdksUserAgent()
+    {
+        using LoopbackServer graph = new();
+        Task serving = graph.ServeAsync(LoopbackServer.Ok);
+        GraphCredential credential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-jwt"), new Uri($"http://127.0.0.1:{graph.Port}"));
+
+        // A loopback Graph root answers over http, which the downloader refuses only once the response is in.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => FileDownloader.CreateDefault().OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            downloadUrl: null,
+            new Uri(ContentUrl),
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Contains($"User-Agent: teams.net/{TeamsBotApplication.Version}", Assert.Single(graph.RequestHeaders).Split(Environment.NewLine));
+    }
+
+    /// <summary>When the fallback's <c>contentUrl</c> read gets no usable response from a real socket, the error's text carries neither the token nor either address.</summary>
+    [Fact]
+    public async Task KeepsTheTokenAndBothAddressesOutOfAFallbacksTransportError()
+    {
+        const string link = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12";
+        using LoopbackServer graph = new();
+        // A malformed status line fails the read at once; a socket closed with no bytes is retried, which this one-shot server would not answer.
+        Task serving = graph.ServeAsync(() => "not-http\r\n\r\n");
+        Uri root = new($"http://127.0.0.1:{graph.Port}");
+        LinkRefusedThenRealSocketHandler handler = new(GraphShare.EncodeSharingUrl(link)) { InnerHandler = new SocketsHttpHandler() };
+        GraphCredential credential = new(FileActor.AgenticUser, _ => Task.FromResult<string?>("not-a-real-agent-token"), root);
+
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => new FileDownloader(new HttpClient(handler)).OpenIncomingFileStreamAsync(
+            ConversationType.Personal,
+            new Uri(link),
+            new Uri(ContentUrl),
+            contentType: null,
+            priorFetchSucceeded: false,
+            credential,
+            attachmentStyle: null,
+            botApiCredential: null,
+            sharePointCredential: null,
+            tenantId: null,
+            teamsTurn: true,
+            CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(10));
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        string printed = error.ToString();
+        Assert.DoesNotContain("not-a-real-agent-token", printed, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(link), printed, StringComparison.Ordinal);
+        Assert.DoesNotContain(GraphShare.EncodeSharingUrl(ContentUrl), printed, StringComparison.Ordinal);
+    }
+
+    /// <summary>Refuses the sharing link read with a 403 over https, and sends every other request to a real socket.</summary>
+    private sealed class LinkRefusedThenRealSocketHandler(string encodedLink) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => request.RequestUri!.AbsolutePath.Contains(encodedLink, StringComparison.Ordinal)
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("""{"error":{"code":"accessDenied"}}""", Encoding.UTF8, "application/json"),
+                    RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://graph.microsoft.com/v1.0/shares/x/driveItem/content"),
+                })
+                : base.SendAsync(request, cancellationToken);
+    }
+
     [Fact]
     public void DiRegisteredClient_FollowsRedirectsThroughTheFileRedirectHandler()
     {
@@ -411,23 +558,64 @@ public class FileDownloaderTransportTests
     }
 
     /// <summary>
-    /// The client's header values are redacted in its logs, because its requests can carry the bot's SharePoint token, a
-    /// Graph token, or the Bot API token for inline images. .NET 8 logs them at Trace unless the client redacts them.
+    /// The client writes no log records across a redirect: no request address, redirect address or header value.
     /// </summary>
     [Fact]
-    public async Task DiRegisteredClient_RedactsItsHeaderValuesInItsLogs()
+    public async Task DiRegisteredClient_WritesNoLogRecords_AcrossARedirect()
+    {
+        const string GraphAddress = "https://graph.microsoft.com/v1.0/shares/u!aHR0cHM6Ly9jb250b3NvLnNoYXJlcG9pbnQuY29tL3MvYWJj/driveItem/content";
+        const string HopAddress = "https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=abc&tempauth=hop-query";
+        CapturingLoggerProvider logs = new();
+        RedirectThenOkHandler handler = new(new Uri(HopAddress));
+        using ServiceProvider provider = BuildAppContainer(handler, logs: logs);
+        HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
+        using HttpRequestMessage request = new(HttpMethod.Get, new Uri(GraphAddress));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
+
+        using HttpResponseMessage response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal([new Uri(GraphAddress), new Uri(HopAddress)], handler.Requests);
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("u!aHR0", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Messages, message => message.Contains("contoso.sharepoint.com", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A developer who adds the default logger back to the client gets header names without their values.
+    /// </summary>
+    [Fact]
+    public async Task DiRegisteredClient_RedactsHeaderValues_WhenADeveloperAddsTheDefaultLoggerBack()
     {
         CapturingLoggerProvider logs = new();
-        using ServiceProvider provider = BuildAppContainer(new RecordingHandler(), logs: logs);
+        using ServiceProvider provider = BuildAppContainer(
+            new RecordingHandler(),
+            logs: logs,
+            afterRegistration: services => services.AddHttpClient<FileDownloader>().AddDefaultLogger());
         HttpClient client = provider.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(FileDownloader));
         using HttpRequestMessage request = new(HttpMethod.Get, new Uri(DownloadUrl));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "test-credential");
 
         using HttpResponseMessage response = await client.SendAsync(request);
 
-        // The header name is still logged, so this fails if the header logging stops running rather than redacting.
+        // The header name is still logged, so this fails if the logger stops running rather than redacting.
         Assert.Contains(logs.Messages, message => message.Contains("Authorization", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(logs.Messages, message => message.Contains("test-credential", StringComparison.Ordinal));
+    }
+
+    /// <summary>Answers the first request with a 302 to <c>location</c> and every later one with a 200.</summary>
+    private sealed class RedirectThenOkHandler(Uri location) : HttpMessageHandler
+    {
+        public List<Uri?> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request.RequestUri);
+            HttpResponseMessage response = Requests.Count == 1
+                ? new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = location } }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("bytes") };
+            response.RequestMessage = request;
+            return Task.FromResult(response);
+        }
     }
 
     /// <summary>The container the hosting extensions build, with every registration left as shipped, primary handler included.</summary>
