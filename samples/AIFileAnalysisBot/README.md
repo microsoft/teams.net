@@ -93,7 +93,7 @@ Not every refusal means the URL expired. A `401` or `403` on a URL that hasn't e
 
 ### Agentic users
 
-Sideloading this sample will not reach an agentic user. An agentic user receives activities on its blueprint's notification URL rather than at your bot endpoint, and needs a Graph file permission consented on that blueprint by an administrator. If you have one, point its notification URL at this sample. To provision one, see the [Microsoft Agent 365 documentation](https://learn.microsoft.com/microsoft-agent-365/) and [inheritable permissions](https://learn.microsoft.com/entra/agent-id/concept-inheritable-permissions).
+Sideloading this sample will not reach an agentic user. An agentic user receives activities on its blueprint's notification URL rather than at your bot endpoint, and needs the delegated Graph permission `Files.Read.All` consented on that blueprint by an administrator. If you have one, point its notification URL at this sample. To provision one, see the [Microsoft Agent 365 documentation](https://learn.microsoft.com/microsoft-agent-365/) and [inheritable permissions](https://learn.microsoft.com/entra/agent-id/concept-inheritable-permissions).
 
 Unlike the sideloaded 1:1 bot, an agentic user also receives files in group chats and channels, from messages that @mention it. The handler code is unchanged: `ListAsync()` then `DownloadAsync()`, with the SDK selecting the agent's own credential rather than the app's. A failed Graph read raises `FileCredentialException` when no credential was available, or `FileAccessException` when the service refused. Both name the identity involved and link its permissions documentation. Any other failed status raises `FileDownloadException`, with Graph's own text in `Details`.
 
