@@ -688,14 +688,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         Activity? span,
         CancellationToken cancellationToken)
     {
-        // Only the agentic user's read checks before acquiring and sending, so the obsolete overloads keep their behavior.
-        if (route is not null)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-        }
+        cancellationToken.ThrowIfCancellationRequested();
 
         FileActor? actor = credential?.Actor;
-        (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, stopsOnCancel: route is not null, cancellationToken).ConfigureAwait(false);
+        (string? token, string? tokenFailure, bool unexpectedActivity) = await TryResolveTokenAsync(credential, cancellationToken).ConfigureAwait(false);
 
         if (unexpectedActivity)
         {
@@ -732,10 +728,7 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
         }
 
         // Acquiring the token can take a network round trip, so a caller that gave up meanwhile is not sent the request.
-        if (route is not null)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-        }
+        cancellationToken.ThrowIfCancellationRequested();
 
         HttpResponseMessage response;
 
@@ -1029,10 +1022,10 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
     }
 
     /// <summary>
-    /// Resolve a Graph token without throwing.
-    /// <para>On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact rather than surfacing as an unrelated exception.</para>
+    /// Resolve a Graph token, returning an acquisition failure rather than throwing it, so the caller can choose the error to raise.
+    /// <para>A caller's cancel is thrown as is.</para>
     /// </summary>
-    private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, bool stopsOnCancel, CancellationToken cancellationToken)
+    private async Task<(string? Token, string? Failure, bool UnexpectedActivity)> TryResolveTokenAsync(GraphCredential? credential, CancellationToken cancellationToken)
     {
         if (credential is null)
         {
@@ -1041,9 +1034,8 @@ public sealed class FileDownloader(HttpClient httpClient, ILogger<FileDownloader
 
         try
         {
-            // On an agentic user's read, a caller who gives up stops the wait even when the credential ignores the token, as on the bot path.
-            Task<string?> pending = credential.GetTokenAsync(cancellationToken);
-            string? token = await (stopsOnCancel ? pending.WaitAsync(cancellationToken) : pending).ConfigureAwait(false);
+            // A caller who gives up stops the wait even when the credential ignores the token, as on the bot path.
+            string? token = await credential.GetTokenAsync(cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             return (string.IsNullOrEmpty(token) ? null : token, null, false);
         }
         catch (OperationCanceledException)

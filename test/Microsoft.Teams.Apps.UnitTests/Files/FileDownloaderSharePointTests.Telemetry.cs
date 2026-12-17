@@ -634,40 +634,34 @@ public partial class FileDownloaderSharePointTests
         Assert.Empty(requests.Measurements);
     }
 
-    /// <summary>The obsolete public overload keeps waiting for a credential that ignores the caller's cancel, as before.</summary>
+    /// <summary>The obsolete public overload also stops waiting for a credential that ignores the caller's cancel, and sends nothing.</summary>
     [Fact]
-    public async Task KeepsWaitingForTheToken_ForAPublicOverloadRead_WhenTheCallerCancels()
+    public async Task StopsWaitingForTheToken_ForAPublicOverloadRead_WhenTheCallerCancels()
     {
         using CancellationTokenSource cancel = new();
-        TaskCompletionSource<string?> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<string?> never = new();
         RecordingHandler handler = new();
         GraphCredential ignoresCancel = new(FileActor.AgenticUser, _ =>
         {
             cancel.Cancel();
-            return pending.Task;
+            return never.Task;
         });
 
-        Task<OpenedFileStream> read = new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
             ConversationType.Personal,
             null,
             AgenticContentUrl,
             contentType: null,
             priorFetchSucceeded: false,
             ignoresCancel,
-            cancel.Token);
-        await Task.Delay(100);
-        Assert.False(read.IsCompleted);
+            cancel.Token)).WaitAsync(TimeSpan.FromSeconds(10));
 
-        pending.SetResult("not-a-real-graph-token");
-        Exception? error = await Record.ExceptionAsync(async () => await (await read.WaitAsync(TimeSpan.FromSeconds(10))).DisposeAsync());
-
-        Assert.Null(error);
-        Assert.Single(handler.Calls);
+        Assert.Empty(handler.Calls);
     }
 
-    /// <summary>The obsolete public overload keeps its behavior with a cancelled token: its credential is still asked for a token, and the request is still sent.</summary>
+    /// <summary>The obsolete public overload with an already-cancelled token asks for no token and sends nothing.</summary>
     [Fact]
-    public async Task StillAcquiresTheToken_ForAPublicOverloadRead_WithACancelledToken()
+    public async Task AcquiresNoToken_ForAPublicOverloadRead_WithACancelledToken()
     {
         using CancellationTokenSource cancel = new();
         await cancel.CancelAsync();
@@ -679,21 +673,17 @@ public partial class FileDownloaderSharePointTests
         });
         RecordingHandler handler = new();
 
-        Exception? error = await Record.ExceptionAsync(async () =>
-        {
-            await using OpenedFileStream opened = await new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
-                ConversationType.Personal,
-                null,
-                AgenticContentUrl,
-                contentType: null,
-                priorFetchSucceeded: false,
-                counting,
-                cancel.Token);
-        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new FileDownloader(new HttpClient(handler)).OpenFileStreamAsync(
+            ConversationType.Personal,
+            null,
+            AgenticContentUrl,
+            contentType: null,
+            priorFetchSucceeded: false,
+            counting,
+            cancel.Token));
 
-        Assert.Null(error);
-        Assert.Equal(1, acquisitions);
-        Assert.Single(handler.Calls);
+        Assert.Equal(0, acquisitions);
+        Assert.Empty(handler.Calls);
     }
 
     /// <summary>
