@@ -70,7 +70,16 @@ public class Context<TActivity>(TeamsBotApplication botApplication, TActivity ac
             Activity.Recipient?.GetAgenticIdentity(),
             agenticUserTurn,
             TeamsBotApplication.GraphBaseUrl,
-            (identity, ct) => TeamsBotApplication.GetAgenticGraphTokenAsync(identity, Activity.TenantId, ct)),
+            (identity, ct) =>
+            {
+                // The recipient's own tenant wins; when it names none, the activity's is used. The identity is a copy made for this turn.
+                if (string.IsNullOrEmpty(identity.TenantId))
+                {
+                    identity.TenantId = Activity.TenantId;
+                }
+
+                return TeamsBotApplication.GetAgenticGraphTokenAsync(identity, ct);
+            }),
         // Inline images are read with the turn's Bot API token, not Graph.
         FilesCredential.SelectInlineImage(
             Activity.Recipient?.GetAgenticIdentity(),
