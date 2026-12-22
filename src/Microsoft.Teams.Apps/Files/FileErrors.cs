@@ -10,7 +10,7 @@ namespace Microsoft.Teams.Apps.Files;
 /// <summary>
 /// Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or could not be converted.
 /// <para>Lets a caller catch those with one <c>catch</c> clause, so a new one can be added without callers changing. Every <c>401</c> or <c>403</c> on a file download is one of these.</para>
-/// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and a read through Graph or an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
+/// <para>A transport or service failure the SDK cannot attribute isn't one of these. A request to a download URL, or a read through Graph, that got any other status that isn't a success, such as a <c>404</c>, a <c>429</c>, or a <c>5xx</c>, throws <see cref="FileDownloadException"/>, which derives from <see cref="HttpRequestException"/>, so <c>catch (HttpRequestException)</c> catches it. A network failure surfaces as the HTTP client's own exception, and an inline image's response with another status as an <see cref="HttpRequestException"/>.</para>
 /// </summary>
 public class FileException : Exception
 {
@@ -226,6 +226,7 @@ public enum FileDownloadReason
 /// <summary>
 /// Raised when a request to a download URL was sent and got a status that isn't a success, other than a <c>401</c> or <c>403</c>. Those throw <see cref="FileUrlExpiredException"/> when the download URL is known to have expired, or <see cref="FileAccessException"/> otherwise.
 /// <para>Derives from <see cref="HttpRequestException"/>, and <see cref="HttpRequestException.StatusCode"/> is set. A <c>404</c>, <c>429</c>, or other error status threw <see cref="HttpRequestException"/> before, so an existing <c>catch (HttpRequestException)</c> still catches it. Like those, it isn't a <see cref="FileException"/>.</para>
+/// <para>A read through Graph whose status isn't a success, other than a <c>401</c> or <c>403</c>, also throws <see cref="FileDownloadException"/>.</para>
 /// <para>Network failures aren't wrapped. They surface as the HTTP client's own exception.</para>
 /// </summary>
 public class FileDownloadException : HttpRequestException
@@ -242,6 +243,13 @@ public class FileDownloadException : HttpRequestException
     /// <summary>The <c>Retry-After</c> header's value, either seconds or an HTTP date, when it was given.</summary>
     public string? RetryAfter { get; }
 
+    /// <summary>
+    /// What the service said, truncated, on a Graph read.
+    /// Any address on the read URL's host or on the host that answered, and any <c>u!</c> encoded link in it, are replaced by <c>redacted</c>.
+    /// Also appended to the message.
+    /// </summary>
+    public string? Details { get; }
+
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with the reason, the response's status, the service's error code and the <c>Retry-After</c> value.</summary>
     /// <param name="reason">Why the request failed.</param>
     /// <param name="status">The response's HTTP status.</param>
@@ -252,12 +260,40 @@ public class FileDownloadException : HttpRequestException
         int status,
         string? errorCode = null,
         string? retryAfter = null)
-        : base(DefaultMessage(reason, status, errorCode, retryAfter), null, (HttpStatusCode)status)
+        : this(reason, status, errorCode, retryAfter, details: null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class with what the service said, appended to the message.</summary>
+    internal FileDownloadException(
+        FileDownloadReason reason,
+        int status,
+        string? errorCode,
+        string? retryAfter,
+        string? details)
+        : base(
+            string.IsNullOrEmpty(details)
+                ? DefaultMessage(reason, status, errorCode, retryAfter)
+                : $"{DefaultMessage(reason, status, errorCode, retryAfter)} (service said: {details})",
+            null,
+            (HttpStatusCode)status)
     {
         Reason = reason;
         Status = status;
         ErrorCode = errorCode;
         RetryAfter = retryAfter;
+        Details = details;
+    }
+
+    /// <summary>A copy of <paramref name="original"/> with <paramref name="suffix"/> added to its message and <paramref name="innerException"/> as its cause.</summary>
+    internal FileDownloadException(FileDownloadException original, string suffix, Exception innerException)
+        : base(original.Message + suffix, innerException, original.StatusCode)
+    {
+        Reason = original.Reason;
+        Status = original.Status;
+        ErrorCode = original.ErrorCode;
+        RetryAfter = original.RetryAfter;
+        Details = original.Details;
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileDownloadException"/> class. <see cref="Reason"/> is left <c>null</c>.</summary>
@@ -278,7 +314,8 @@ public class FileDownloadException : HttpRequestException
     {
     }
 
-    // Says what the failure means. Never the URL or the response body: telemetry records this message on the download span.
+    // Says what the failure means. Never the URL or the response body: telemetry records a download URL read's message on the download span.
+    // A Graph read appends the service's text from Details in the internal constructor.
     // CS8524 is suppressed as in FileException.DescribeActor, so a new reason fails the build here rather than falling into a default arm.
 #pragma warning disable CS8524
     private static string DefaultMessage(FileDownloadReason reason, int status, string? errorCode, string? retryAfter)
@@ -432,12 +469,13 @@ public class FileAccessException : FileException
     public FileActor? Actor { get; }
 
     /// <summary>
-    /// What the storage service itself said, verbatim and truncated, when it said anything.
+    /// What the storage service itself said, truncated, when it said anything.
+    /// On a Graph read, any address on the read URL's host or on the host that answered, and any <c>u!</c> encoded link in it, are replaced by <c>redacted</c>.
     /// <para>A <c>403</c> covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist, which are indistinguishable on the wire: Graph answers all three with <c>403</c>, because telling an unauthorized caller whether a resource exists would disclose it. That collapse is right for branching and wrong for diagnosis, so the original text is kept here rather than discarded.</para>
     /// </summary>
     public string? Details { get; }
 
-    /// <summary>SharePoint's error code, from a JSON error body's <c>error.code</c>, when a download URL was refused and the body gave one. <c>null</c> otherwise.</summary>
+    /// <summary>The service's error code, from a JSON error body's <c>error.code</c>, when it was captured.</summary>
     public string? ErrorCode { get; }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with the status Graph returned, the identity the fetch was attempted as, and whatever the service said.</summary>
@@ -454,17 +492,28 @@ public class FileAccessException : FileException
         Details = details;
     }
 
+    /// <summary>A copy of <paramref name="original"/> with <paramref name="suffix"/> added to its message and <paramref name="innerException"/> as its cause.</summary>
+    internal FileAccessException(FileAccessException original, string suffix, Exception innerException)
+        : base(original.Message + suffix, innerException)
+    {
+        Status = original.Status;
+        Actor = original.Actor;
+        Details = original.Details;
+        ErrorCode = original.ErrorCode;
+    }
+
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class. <see cref="Status"/> is left <c>0</c>.</summary>
     public FileAccessException() : base("cannot fetch file bytes through Graph: access was denied")
     {
     }
 
-    /// <summary>A refusal of a download URL that wasn't known to have expired, carrying SharePoint's error code, when it gave one, as <see cref="ErrorCode"/>.</summary>
-    private FileAccessException(string message, int status, FileActor actor, string? errorCode) : base(message)
+    /// <summary>A refusal with its own message, carrying the service's error code and text, when it gave them, as <see cref="ErrorCode"/> and <see cref="Details"/>.</summary>
+    private FileAccessException(string message, int status, FileActor actor, string? errorCode, string? details = null) : base(message)
     {
         Status = status;
         Actor = actor;
         ErrorCode = errorCode;
+        Details = details;
     }
 
     /// <summary>
@@ -486,6 +535,29 @@ public class FileAccessException : FileException
             status,
             FileActor.App,
             errorCode);
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class for a Graph read's refusal, with the service's error code.</summary>
+    /// <param name="status">The HTTP status Graph returned.</param>
+    /// <param name="actor">The identity the fetch was attempted as.</param>
+    /// <param name="details">What the storage service said, already truncated.</param>
+    /// <param name="errorCode">The service's error code, from a JSON error body's <c>error.code</c>.</param>
+    internal FileAccessException(int status, FileActor? actor, string? details, string? errorCode)
+        : this(status, actor, details)
+    {
+        ErrorCode = errorCode;
+    }
+
+    /// <summary>
+    /// Graph redirected the read and the host it redirected to answered <c>401</c>.
+    /// <para>The message never names the URL.</para>
+    /// </summary>
+    /// <param name="details">What the storage service said, already truncated.</param>
+    /// <param name="errorCode">The service's error code, from a JSON error body's <c>error.code</c>.</param>
+    internal static FileAccessException RedirectRefused(string? details, string? errorCode)
+    {
+        string message = "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The tenant may have turned off pre-authenticated download URLs";
+        return new FileAccessException(string.IsNullOrEmpty(details) ? message : $"{message} (service said: {details})", 401, FileActor.AgenticUser, errorCode, details);
     }
 
     /// <summary>Initializes a new instance of the <see cref="FileAccessException"/> class with a specified error message. <see cref="Status"/> is left <c>0</c>.</summary>

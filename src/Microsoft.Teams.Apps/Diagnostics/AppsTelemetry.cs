@@ -64,7 +64,7 @@ internal static class AppsTelemetry
     // ── File instruments ─────────────────────────────────────────────────
 
     public static readonly Counter<long> FilesDownloadRequests =
-        Meter.CreateCounter<long>(Metrics.FilesDownloadRequests, description: "Total requests the file helpers sent to a personal file's download URL, plus downloads stopped because there was no SharePoint token for a URL that isn't pre-authorized.");
+        Meter.CreateCounter<long>(Metrics.FilesDownloadRequests, description: "Total requests the file helpers sent to a personal file's download URL or, on an agentic user's turn, to Graph, plus downloads stopped because there was no SharePoint token for a URL that isn't pre-authorized.");
 
     /// <summary>
     /// Span names used in the <see cref="AppsTelemetry"/> source.
@@ -127,6 +127,16 @@ internal static class AppsTelemetry
         public const string FilesDownloadUrlExpired = "files.download.url.expired";
         public const string FilesDownloadStopped = "files.download.stopped";
         public const string FilesDownloadErrorReason = "files.download.error_reason";
+        /// <summary>
+        /// On an agentic user's turn, on the span, which read produced the result; on the counter, which read the request was: see <see cref="FilesDownloadRoutes"/>.
+        /// Not set on other reads.
+        /// </summary>
+        public const string FilesDownloadRoute = "files.download.route";
+        /// <summary>
+        /// The link read's status, when a failed link read fell back to the file's <c>contentUrl</c>.
+        /// On the span only.
+        /// </summary>
+        public const string FilesDownloadLinkStatus = "files.download.link_status";
         // On the span only, never the counter, whose tags have to stay low-cardinality.
         public const string FilesDownloadErrorCode = "files.download.error_code";
         public const string HttpResponseStatusCode = "http.response.status_code";
@@ -256,6 +266,16 @@ internal static class AppsTelemetry
         public const string Cancelled = "cancelled";
         /// <summary>The request failed before a response arrived, such as a connection failure or a timeout.</summary>
         public const string Network = "network";
+    }
+
+    /// <summary>
+    /// Values used for the <see cref="Tags.FilesDownloadRoute"/> tag: which read produced an agentic user's file, its sharing link, its <c>contentUrl</c>, or its <c>contentUrl</c> after a failed link read.
+    /// </summary>
+    public static class FilesDownloadRoutes
+    {
+        public const string Link = "link";
+        public const string ContentUrl = "content_url";
+        public const string Fallback = "fallback";
     }
 
     /// <summary>

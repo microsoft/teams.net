@@ -90,6 +90,24 @@ public partial class BotTokenProviderSharePointTests
         Assert.Equal([L1(settings.Fill(botCredential)), L2(settings.Fill(sharePointCredential))], Logged(bot.Logger));
     }
 
+    /// <summary>Given a tenant, every request behind an agentic user's token goes to that tenant rather than the app's own.</summary>
+    [Theory]
+    [InlineData("secret,certificate")]
+    [InlineData("certificate")]
+    public async Task OnTheWire_GetAgenticUserTokenAsync_InATenant_SendsEveryRequestToThatTenant(string configured)
+    {
+        using BotSettings settings = BotSettings.With(configured);
+        await using WireBot bot = new(settings);
+        await bot.StartAsync();
+        BotTokenProvider provider = bot.Container.GetRequiredKeyedService<BotTokenProvider>(settings.Section);
+
+        string? token = await provider.GetAgenticUserTokenAsync(AgenticUser(), GraphScope, FileTenant);
+
+        Assert.Equal(3, Issued(token!));
+        Assert.Equal(3, bot.Entra.TokenRequests.Count);
+        Assert.All(bot.Entra.TokenRequests, r => Assert.Equal(FileTenant, r.Tenant));
+    }
+
     /// <summary>The bot's replies on an agentic user's behalf get their token the same way, through <see cref="BotAuthenticationHandler"/>.</summary>
     [Theory]
     [InlineData("secret,certificate", "a client secret")]
